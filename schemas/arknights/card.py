@@ -1,23 +1,23 @@
-from typing import Any
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, model_validator
 
-from .models.base import BaseCount
 from .models import (
-    Skin,
-    Medal,
-    Tower,
-    Status,
-    Recruit,
-    Routine,
+    AssistChar,
     Building,
     Campaign,
     Character,
     Equipment,
-    AssistChar,
     ManufactureFormulaInfo,
+    Medal,
+    Recruit,
+    Routine,
+    Skin,
+    Status,
+    Tower,
 )
+from .models.base import BaseCount
 
 
 class CharInfo(BaseModel):
@@ -78,7 +78,9 @@ class ArkCard(BaseModel):
             else:
                 equip_id = "original"
 
-            char.uniequip = f"https://torappu.prts.wiki/assets/uniequip_direction/{equip_id}.png"
+            char.uniequip = (
+                f"https://torappu.prts.wiki/assets/uniequip_direction/{equip_id}.png"
+            )
         if isinstance(values, dict):
             values["assistChars"] = assist_chars
             return values
@@ -109,9 +111,13 @@ class ArkCard(BaseModel):
                 if datetime.now().timestamp() >= manu.completeWorkTime:
                     stoke_count += manu.capacity // formula_weight
                 else:
-                    to_be_processed = (manu.completeWorkTime - manu.lastUpdateTime) / (cost_time / manu.speed)
+                    to_be_processed = (manu.completeWorkTime - manu.lastUpdateTime) / (
+                        cost_time / manu.speed
+                    )
                     has_processed = to_be_processed - int(to_be_processed)
-                    additional_complete = (elapsed_time - has_processed * cost_time) / cost_time
+                    additional_complete = (
+                        elapsed_time - has_processed * cost_time
+                    ) / cost_time
                     stoke_count += manu.complete + int(additional_complete) + 1
 
         manufacture_stoke = BaseCount(current=stoke_count, total=stoke_max)

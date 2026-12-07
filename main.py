@@ -1,312 +1,28 @@
 """AstrBot 插件入口：森空岛（Skland）
 
-指令前缀改为 /sk，新增纯文本看板功能
+指令前缀为 /sk，提供账号绑定、签到、看板、角色卡片与公招推荐功能。
+具体业务逻辑拆分在 services/ 下，本文件仅负责指令注册与轻量编排。
 """
 
 import asyncio
-import math
 from pathlib import Path
-from datetime import datetime
 
-import qrcode
-import astrbot.api.message_components as Comp
-from astrbot.api.event import filter, AstrMessageEvent, MessageChain
-from astrbot.api.star import Context, Star
 from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star
 
+from .api import SklandAPI
 from .db import (
-    init_db,
-    get_session,
     SkUser,
-    Character,
-    GachaRecord,
-    StaminaAlert,
-    get_user_by_platform,
-    get_default_ark_character,
-    get_default_ef_character,
     get_ark_characters,
     get_ef_characters,
-    get_all_users_with_umos,
-    get_or_create_stamina_alert,
-    get_gacha_records,
-    delete_gacha_records,
+    get_session,
+    get_user_by_platform,
+    init_db,
 )
-from .api import SklandAPI, SklandLoginAPI
-from .data_source import gacha_table_data
-from .schemas import (
-    CRED,
-    Topics,
-    RogueData,
-    Clue,
-    GachaInfo,
-    GachaCate,
-    EfGachaInfo,
-    GachaPool,
-    GachaPull,
-    GachaGroup,
-    EfGachaPoolInfo,
-    EfGachaGroup,
-    EfGachaPull,
-    GroupedGachaRecord,
-    EfGroupedGachaRecord,
-    EndfieldPoolType,
-    EndfieldCharPoolType,
-    EndfieldWeaponPoolType,
-)
-from .render_adapter import (
-    render_ark_card,
-    render_ef_card,
-    render_rogue_card,
-    render_rogue_info,
-    render_clue_board,
-    render_gacha_history,
-    render_ef_gacha_history,
-)
-from .utils import call_api_with_refresh
-from .skland_cos import fetch_cos_images, _download_image
-
-# 公招模块
-from .recruit_data import RECRUIT_TAG_COUNT
-from .recruit_calc import normalize_tags, calculate_combinations, format_recommendation
-from .recruit_vision import recognize_tags_from_image
-
-
-# ==================== 抽卡记录辅助函数 ====================
-
-
-def _get_up_chars(pool_id: str) -> tuple[list[str], list[str]]:
-    """获取卡池 UP 五星和六星角色列表"""
-    up_five_chars, up_six_chars = [], []
-    for gacha_detail in gacha_table_data.gacha_details:
-        if gacha_detail.gachaPoolId != pool_id:
-            continue
-        up_char = gacha_detail.gachaPoolDetail.detailInfo.upCharInfo
-        avail_char = gacha_detail.gachaPoolDetail.detailInfo.availCharInfo
-        if up_char and hasattr(up_char, "perCharList") and up_char.perCharList:
-            for up_char_item in up_char.perCharList:
-                if up_char_item.rarityRank == 4:
-                    up_five_chars = up_char_item.charIdList
-                elif up_char_item.rarityRank == 5:
-                    up_six_chars = up_char_item.charIdList
-        elif avail_char and hasattr(avail_char, "perAvailList") and avail_char.perAvailList:
-            for avail_char_item in avail_char.perAvailList:
-                if avail_char_item.rarityRank == 4:
-                    up_five_chars = avail_char_item.charIdList
-                elif avail_char_item.rarityRank == 5:
-                    up_six_chars = avail_char_item.charIdList
-    return up_five_chars, up_six_chars
-
-
-def _get_pool_info(pool_id: str) -> tuple[int, int, int]:
-    """获取卡池开放时间、结束时间和规则类型"""
-    for gacha_table in gacha_table_data.gacha_table:
-        if gacha_table.gachaPoolId == pool_id:
-            return gacha_table.openTime, gacha_table.endTime, gacha_table.gachaRuleType
-    return 0, 0, 0
-
-
-def _infer_pool_category(pool_id: str) -> str:
-    """根据 pool_id 推导终末地卡池类别"""
-    pid = pool_id.lower()
-    if pid.startswith("special"):
-        return "special"
-    if pid.startswith("wepon") or pid.startswith("weapon"):
-        return "weapon"
-    if pid == "beginner":
-        return "beginner"
-    return "standard"
-
-
-def group_gacha_records(records: list[GachaRecord]) -> GroupedGachaRecord:
-    """将明日方舟抽卡记录按卡池分组"""
-    from collections import defaultdict
-
-    temp_grouped_records = defaultdict(lambda: defaultdict(list))
-    for record in records:
-        temp_grouped_records[record.pool_id][record.gacha_ts].append(record)
-
-    final_pools_data: list[GachaPool] = []
-    for pool_id, ts_dict in temp_grouped_records.items():
-        up_five_chars, up_six_chars = _get_up_chars(pool_id)
-        open_time, end_time, gacha_rule_type = _get_pool_info(pool_id)
-        gacha_groups: list[GachaGroup] = [
-            GachaGroup(
-                gacha_ts=gacha_ts,
-                pulls=[
-                    GachaPull(
-                        pool_name=p.pool_name,
-                        char_id=p.char_id,
-                        char_name=p.char_name,
-                        rarity=p.rarity,
-                        is_new=p.is_new,
-                        pos=p.pos,
-                    )
-                    for p in pulls
-                ],
-            )
-            for gacha_ts, pulls in ts_dict.items()
-        ]
-        # 取第一个非空记录作为卡池名称
-        first_pull = next(
-            (pull for group in gacha_groups for pull in group.pulls),
-            None,
-        )
-        pool_name = first_pull.pool_name if first_pull else "未知寻访"
-        gacha_pool = GachaPool(
-            gachaPoolId=pool_id,
-            gachaPoolName=pool_name,
-            openTime=open_time,
-            endTime=end_time,
-            up_five_chars=up_five_chars,
-            up_six_chars=up_six_chars,
-            gachaRuleType=gacha_rule_type,
-            records=gacha_groups,
-        )
-        final_pools_data.append(gacha_pool)
-
-    return GroupedGachaRecord(pools=final_pools_data)
-
-
-def group_ef_gacha_records(records: list[GachaRecord]) -> EfGroupedGachaRecord:
-    """将终末地抽卡记录按卡池分组"""
-    from collections import defaultdict
-
-    temp_grouped_records = defaultdict(lambda: defaultdict(list))
-    for record in records:
-        temp_grouped_records[record.pool_id][record.gacha_ts].append(record)
-
-    beginner_pools: list[EfGachaPoolInfo] = []
-    standard_pools: list[EfGachaPoolInfo] = []
-    special_pools: list[EfGachaPoolInfo] = []
-    weapon_pools: list[EfGachaPoolInfo] = []
-
-    for pool_id, ts_dict in temp_grouped_records.items():
-        gacha_groups: list[EfGachaGroup] = [
-            EfGachaGroup(
-                gacha_ts=gacha_ts,
-                pulls=[
-                    EfGachaPull(
-                        pool_name=p.pool_name,
-                        item_id=p.char_id,
-                        item_name=p.char_name,
-                        item_type=p.item_type,
-                        rarity=p.rarity,
-                        is_new=p.is_new,
-                        is_free=p.is_free,
-                        seq_id=p.pos,
-                    )
-                    for p in pulls
-                ],
-            )
-            for gacha_ts, pulls in ts_dict.items()
-        ]
-        first_record = next(iter(next(iter(ts_dict.values()))))
-        pool_type = first_record.item_type if first_record.item_type else "char"
-        # 取第一个非空记录作为卡池名称
-        first_pull = next(
-            (pull for group in gacha_groups for pull in group.pulls),
-            None,
-        )
-        pool_name = first_pull.pool_name if first_pull else "未知卡池"
-        pool_info = EfGachaPoolInfo(
-            pool_id=pool_id,
-            pool_name=pool_name,
-            pool_type=pool_type,
-            records=gacha_groups,
-        )
-        category = _infer_pool_category(pool_id)
-        if category == "beginner":
-            beginner_pools.append(pool_info)
-        elif category == "special":
-            special_pools.append(pool_info)
-        elif category == "weapon":
-            weapon_pools.append(pool_info)
-        else:
-            standard_pools.append(pool_info)
-
-    return EfGroupedGachaRecord(
-        beginner_pools=beginner_pools,
-        standard_pools=standard_pools,
-        special_pools=special_pools,
-        weapon_pools=weapon_pools,
-    )
-
-
-async def get_all_gacha_records(char: Character, cate: GachaCate, access_token: str, role_token: str, ak_cookie: str):
-    """异步生成器：获取指定分类下的所有明日方舟抽卡记录"""
-    import httpx
-
-    async with httpx.AsyncClient() as client:
-        page = await SklandAPI.get_gacha_history(char.uid, role_token, access_token, ak_cookie, cate.id)
-        prev_ts, prev_pos = None, None
-
-        while page and page.gacha_list:
-            for record in page.gacha_list:
-                yield record
-            if not page.hasMore:
-                break
-            if (page.next_ts, page.next_pos) == (prev_ts, prev_pos):
-                break
-            prev_ts, prev_pos = page.next_ts, page.next_pos
-            page = await SklandAPI.get_gacha_history(
-                char.uid,
-                role_token,
-                access_token,
-                ak_cookie,
-                cate.id,
-                gachaTs=page.next_ts,
-                pos=page.next_pos,
-                client=client,
-            )
-
-
-async def get_all_ef_gacha_records(
-    char: Character,
-    pool_type: EndfieldPoolType,
-    role_token: str,
-    concurrency: int = 8,
-):
-    """获取指定卡池类型下的所有终末地抽卡记录
-
-    自动处理分页，并发请求数据直到获取全部记录。
-    """
-    import itertools
-
-    if concurrency <= 0:
-        raise ValueError("concurrency must be greater than 0")
-
-    server_id = char.channel_master_id
-    first_page = await SklandAPI.get_ef_gacha_history(pool_type, server_id, role_token)
-    if not first_page.gacha_list:
-        return []
-    if not first_page.hasMore:
-        return first_page.gacha_list
-
-    page_size = len(first_page.gacha_list)  # normally 5
-    last_seq = first_page.gacha_list[-1].seq_id_int
-    last_seq_lock = asyncio.Lock()
-
-    async def fetch_page(client: httpx.AsyncClient) -> list[EfGachaInfo]:
-        nonlocal last_seq
-        records: list[EfGachaInfo] = []
-        while True:
-            async with last_seq_lock:
-                seq_id, last_seq = last_seq, last_seq - page_size
-            if seq_id <= 0:
-                break
-            seq_end = seq_id - page_size
-            page = await SklandAPI.get_ef_gacha_history(pool_type, server_id, role_token, str(seq_id), client)
-            gacha_infos = [i for i in page.gacha_list if seq_end <= i.seq_id_int < seq_id]
-            records.extend(gacha_infos)
-            if not page.hasMore:
-                break
-        return records
-
-    import httpx
-    async with httpx.AsyncClient() as client:
-        results = await asyncio.gather(*(fetch_page(client) for _ in range(concurrency)))
-
-    return sorted(itertools.chain(first_page.gacha_list, *results), key=lambda x: x.seq_id_int, reverse=True)
+from .schemas import CRED
+from .services import accounts, boards, cards, recruit, stamina
+from .services.messages import sk
 
 
 class SklandPlugin(Star):
@@ -318,47 +34,26 @@ class SklandPlugin(Star):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "skland.db"
         self._qrcode_tasks: dict[str, dict] = {}
-        # 体力预警后台任务
         self._alert_task = None
         self._alert_stop_event = asyncio.Event()
 
-    @filter.on_astrbot_loaded()
-    async def on_loaded(self):
+    @filter.on_plugin_loaded()
+    async def on_plugin_loaded(self, metadata=None):
+        """插件（含热重载）加载完成：初始化数据库并启动体力预警轮询"""
         await init_db(str(self.db_path))
         logger.info("[Skland] 插件已加载，数据库就绪")
-        # 加载卡池数据（用于抽卡分析）
-        try:
-            downloaded = await gacha_table_data.load()
-            if downloaded:
-                logger.info("[Skland] 卡池数据已下载/更新")
-            else:
-                logger.info("[Skland] 卡池数据已是最新")
-        except Exception as e:
-            logger.warning(f"[Skland] 卡池数据加载失败: {e}")
-        # 启动体力预警后台轮询
-        self._start_stamina_alert_loop()
+        stamina.start_alert_loop(self)
 
-    @staticmethod
-    def _format_error(e: Exception) -> str:
-        """格式化异常为友好的错误消息
-
-        区分 Token 失效和其他错误，Token 失效时提示重新登录
-        """
-        from .exception import LoginException, UnauthorizedException
-
-        msg = str(e)
-        if isinstance(e, (LoginException, UnauthorizedException)):
-            if "Token 已失效" in msg:
-                return msg  # 已经包含提示
-            return f"Token 已失效, 请使用 /sk login 重新扫码绑定.\n原始错误: {msg}"
-        elif isinstance(e, Exception):
-            return f"请求失败: {msg}"
-        return f"未知错误: {msg}"
-
-    @staticmethod
-    def _sk(text: str) -> str:
-        """统一添加插件前缀，便于外部插件识别来源"""
-        return f"[Sklands]\n{text}"
+    async def terminate(self):
+        """插件卸载/热重载时取消后台任务，避免旧实例的轮询继续运行"""
+        self._alert_stop_event.set()
+        if self._alert_task and not self._alert_task.done():
+            self._alert_task.cancel()
+            try:
+                await self._alert_task
+            except asyncio.CancelledError:
+                pass
+        logger.info("[Skland] 插件已卸载，后台任务已停止")
 
     # ==================== 指令组 ====================
 
@@ -372,190 +67,8 @@ class SklandPlugin(Star):
     @sk.command("login")
     async def cmd_login(self, event: AstrMessageEvent):
         """扫码绑定森空岛账号（推荐） 用法: /sk login"""
-        sender_id = event.get_sender_id()
-        umo = event.unified_msg_origin
-
-        try:
-            scan_id = await SklandLoginAPI.get_scan()
-        except Exception as e:
-            yield event.plain_result(self._sk(f"❌ 获取二维码失败: {e}"))
-            return
-
-        try:
-            scan_url = f"hypergryph://scan_login?scanId={scan_id}"
-            qr_img = qrcode.make(scan_url)
-            qr_path = self.data_dir / f"qrcode_{sender_id}.png"
-            qr_img.save(str(qr_path))
-        except Exception as e:
-            yield event.plain_result(self._sk(f"❌ 生成二维码失败: {e}"))
-            return
-
-        yield event.plain_result(
-            self._sk(
-                "请使用[森空岛APP]扫描下方二维码完成绑定\n"
-                "二维码有效期约2分钟"
-            )
-        )
-
-        # 尝试获取 QQ 平台的 message_id 以便扫码成功后自动撤回
-        qrcode_msg_id = None
-        try:
-            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-            if isinstance(event, AiocqhttpMessageEvent):
-                import base64
-                with open(qr_path, "rb") as f:
-                    img_b64 = base64.b64encode(f.read()).decode()
-                client = event.bot
-                # 尝试用 OneBot API 发送图片并获取 message_id
-                if event.get_group_id():
-                    resp = await client.call_action(
-                        "send_group_msg",
-                        group_id=int(event.get_group_id()),
-                        message=f"[CQ:image,file=base64://{img_b64}]"
-                    )
-                else:
-                    resp = await client.call_action(
-                        "send_private_msg",
-                        user_id=int(event.get_sender_id()),
-                        message=f"[CQ:image,file=base64://{img_b64}]"
-                    )
-                # 解析返回的 message_id
-                if isinstance(resp, dict):
-                    qrcode_msg_id = resp.get("data", {}).get("message_id") or resp.get("message_id")
-                logger.debug(f"[Skland] 二维码消息 ID: {qrcode_msg_id}")
-            else:
-                yield event.image_result(str(qr_path))
-        except Exception as e:
-            logger.warning(f"[Skland] 尝试获取二维码消息 ID 失败, 将不会自动撤回: {e}")
-            yield event.image_result(str(qr_path))
-
-        self._qrcode_tasks[scan_id] = {
-            "umo": umo,
-            "sender_id": sender_id,
-            "qrcode_msg_id": qrcode_msg_id,
-            "event": event if 'AiocqhttpMessageEvent' in str(type(event)) else None,
-        }
-        asyncio.create_task(self._poll_scan_status(scan_id))
-
-    async def _poll_scan_status(self, scan_id: str):
-        task_info = self._qrcode_tasks.get(scan_id)
-        if not task_info:
-            return
-        umo = task_info["umo"]
-        sender_id = task_info["sender_id"]
-
-        for i in range(40):
-            await asyncio.sleep(3)
-            try:
-                scan_code = await SklandLoginAPI.get_scan_status(scan_id)
-                if not scan_code:
-                    continue
-
-                token = await SklandLoginAPI.get_token_by_scan_code(scan_code)
-                grant_code = await SklandLoginAPI.get_grant_code(token, 0)
-                cred_data = await SklandLoginAPI.get_cred(grant_code)
-
-                skland_user_id = None
-                try:
-                    skland_user_id = await SklandAPI.get_user_ID(cred_data)
-                except Exception:
-                    pass
-
-                async with await get_session() as session:
-                    existing = await get_user_by_platform(session, sender_id)
-                    if existing:
-                        existing.cred = cred_data.cred
-                        existing.cred_token = cred_data.token
-                        existing.access_token = token
-                        existing.umo = umo
-                        if skland_user_id:
-                            existing.user_id = skland_user_id
-                        user = existing
-                    else:
-                        user = SkUser(
-                            platform_user_id=sender_id,
-                            user_id=skland_user_id,
-                            access_token=token,
-                            cred=cred_data.cred,
-                            cred_token=cred_data.token,
-                            umo=umo,
-                        )
-                        session.add(user)
-                        await session.flush()
-
-                    try:
-                        binding_list = await SklandAPI.get_binding(cred_data)
-                        for app in binding_list:
-                            for char in app.bindingList:
-                                if char.roles:
-                                    for role in char.roles:
-                                        await session.merge(
-                                            Character(
-                                                id=user.id,
-                                                uid=char.uid,
-                                                role_id=role.roleId,
-                                                nickname=role.nickname,
-                                                app_code=app.appCode,
-                                                channel_master_id=role.serverId,
-                                                isdefault=len(char.roles) == 1 or role.isDefault,
-                                            )
-                                        )
-                                else:
-                                    await session.merge(
-                                        Character(
-                                            id=user.id,
-                                            uid=char.uid,
-                                            nickname=char.nickName,
-                                            app_code=app.appCode,
-                                            channel_master_id=char.channelMasterId,
-                                            isdefault=len(app.bindingList) == 1 or char.isDefault,
-                                        )
-                                    )
-                    except Exception as e:
-                        logger.warning(f"[Skland] 自动拉取角色列表失败: {e}")
-
-                    await session.commit()
-
-                # 检查角色是否同步成功
-                async with await get_session() as check_session:
-                    user_check = await get_user_by_platform(check_session, sender_id)
-                    ark_chars = await get_ark_characters(check_session, user_check) if user_check else []
-                    ef_chars = await get_ef_characters(check_session, user_check) if user_check else []
-                    has_chars = bool(ark_chars or ef_chars)
-
-                if has_chars:
-                    msg = self._sk("✅ 扫码绑定成功!")
-                else:
-                    msg = self._sk(
-                        "✅ 扫码绑定成功!\n"
-                        "⚠️ 但自动同步角色列表失败, 请手动执行 /sk sync 同步游戏角色"
-                    )
-                chain = MessageChain()
-                chain.chain = [Comp.Plain(msg)]
-                await self.context.send_message(umo, chain)
-
-                # 自动撤回二维码消息（QQ 平台）
-                qrcode_msg_id = task_info.get("qrcode_msg_id")
-                event_obj = task_info.get("event")
-                if qrcode_msg_id and event_obj:
-                    try:
-                        client = event_obj.bot
-                        await client.call_action("delete_msg", message_id=int(qrcode_msg_id))
-                        logger.debug(f"[Skland] 已自动撤回二维码消息: {qrcode_msg_id}")
-                    except Exception as e:
-                        logger.warning(f"[Skland] 自动撤回二维码消息失败: {e}")
-
-                break
-
-            except Exception as e:
-                logger.debug(f"[Skland] 轮询中 ({i+1}/40): {e}")
-                continue
-        else:
-            chain = MessageChain()
-            chain.chain = [Comp.Plain(self._sk("❌ 二维码已过期, 请重新发送 /sk login"))]
-            await self.context.send_message(umo, chain)
-        
-        self._qrcode_tasks.pop(scan_id, None)
+        async for r in accounts.cmd_login(self, event):
+            yield r
 
     @sk.command("bind")
     async def cmd_bind(self, event: AstrMessageEvent, cred: str, cred_token: str):
@@ -563,27 +76,29 @@ class SklandPlugin(Star):
         sender_id = event.get_sender_id()
         umo = event.unified_msg_origin
         async with await get_session() as session:
-            existing = await get_user_by_platform(session, sender_id)
-            if existing:
-                existing.cred = cred
-                existing.cred_token = cred_token
-                existing.umo = umo
-                user = existing
+            user = await get_user_by_platform(session, sender_id)
+            if user:
+                user.cred = cred
+                user.cred_token = cred_token
+                user.umo = umo
             else:
-                user = SkUser(platform_user_id=sender_id, cred=cred, cred_token=cred_token, umo=umo)
+                user = SkUser(
+                    platform_user_id=sender_id,
+                    cred=cred,
+                    cred_token=cred_token,
+                    umo=umo,
+                )
                 session.add(user)
                 await session.flush()
 
+            cred_data = CRED(cred=cred, token=cred_token)
             try:
-                cred_data = CRED(cred=cred, token=cred_token)
-                skland_user_id = await SklandAPI.get_user_ID(cred_data)
-                user.user_id = skland_user_id
+                user.user_id = await SklandAPI.get_user_ID(cred_data)
             except Exception:
                 pass
-
-            await self._sync_binding_chars(session, user, CRED(cred=cred, token=cred_token))
+            await accounts.sync_binding_chars(session, user, cred_data)
             await session.commit()
-            yield event.plain_result(self._sk("绑定成功!"))
+        yield event.plain_result(sk("绑定成功!"))
 
     @sk.command("unbind")
     async def cmd_unbind(self, event: AstrMessageEvent):
@@ -592,11 +107,11 @@ class SklandPlugin(Star):
         async with await get_session() as session:
             user = await get_user_by_platform(session, sender_id)
             if not user:
-                yield event.plain_result(self._sk("你还没有绑定账号."))
+                yield event.plain_result(sk("你还没有绑定账号."))
                 return
             await session.delete(user)
             await session.commit()
-            yield event.plain_result(self._sk("已解绑."))
+        yield event.plain_result(sk("已解绑."))
 
     @sk.command("sync")
     async def cmd_sync(self, event: AstrMessageEvent):
@@ -605,11 +120,12 @@ class SklandPlugin(Star):
         async with await get_session() as session:
             user = await get_user_by_platform(session, sender_id)
             if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
+                yield event.plain_result(sk("未绑定森空岛账号."))
                 return
-            cred = CRED(cred=user.cred, token=user.cred_token)
             try:
-                await self._sync_binding_chars(session, user, cred)
+                await accounts.sync_binding_chars(
+                    session, user, CRED(cred=user.cred, token=user.cred_token)
+                )
                 await session.commit()
                 ark_chars = await get_ark_characters(session, user)
                 ef_chars = await get_ef_characters(session, user)
@@ -620,1220 +136,116 @@ class SklandPlugin(Star):
                     parts.append(f"[EndField]: {len(ef_chars)}个")
                 if not ark_chars and not ef_chars:
                     parts.append("未找到任何角色")
-                yield event.plain_result(self._sk("\n".join(parts)))
+                yield event.plain_result(sk("\n".join(parts)))
             except Exception as e:
-                yield event.plain_result(self._sk(f"同步失败: {e}"))
-
-    async def _sync_binding_chars(self, session, user: SkUser, cred_data: CRED):
-        binding_list = await SklandAPI.get_binding(cred_data)
-        for app in binding_list:
-            for char in app.bindingList:
-                if char.roles:
-                    for role in char.roles:
-                        await session.merge(
-                            Character(
-                                id=user.id,
-                                uid=char.uid,
-                                role_id=role.roleId,
-                                nickname=role.nickname,
-                                app_code=app.appCode,
-                                channel_master_id=role.serverId,
-                                isdefault=len(char.roles) == 1 or role.isDefault,
-                            )
-                        )
-                else:
-                    await session.merge(
-                        Character(
-                            id=user.id,
-                            uid=char.uid,
-                            nickname=char.nickName,
-                            app_code=app.appCode,
-                            channel_master_id=char.channelMasterId,
-                            isdefault=len(app.bindingList) == 1 or char.isDefault,
-                        )
-                    )
+                yield event.plain_result(sk(f"同步失败: {e}"))
 
     # ==================== 签到 ====================
 
-    async def _do_ark_sign(self, event: AstrMessageEvent) -> list[str] | None:
-        """执行明日方舟签到；None 表示未绑定账号, [] 表示已绑定但无角色"""
+    async def _sign(self, event: AstrMessageEvent, game: str):
         sender_id = event.get_sender_id()
         async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                return None
-            chars = await get_ark_characters(session, user)
-            if not chars:
-                return []
-
-            results = []
-            for char in chars:
-                cred = CRED(cred=user.cred, token=user.cred_token)
-                try:
-                    result = await call_api_with_refresh(
-                        user, SklandAPI.ark_sign, cred, str(char.uid), char.channel_master_id
-                    )
-                    awards_text = "\n".join(
-                        f"  {award.resource.name} x {award.count}" for award in result.awards
-                    )
-                    results.append(f"✅ {char.nickname} 签到成功, 获得:\n📦{awards_text}")
-                except Exception as e:
-                    error_msg = self._format_error(e)
-                    if "请勿重复签到" in error_msg or "已签到" in error_msg:
-                        results.append(f"ℹ️ {char.nickname} 已签到")
-                    else:
-                        results.append(f"❌ {char.nickname} 签到失败: {error_msg}")
-                await session.commit()
-            return results
-
-    async def _do_ef_sign(self, event: AstrMessageEvent) -> list[str] | None:
-        """执行终末地签到；None 表示未绑定账号, [] 表示已绑定但无角色"""
-        sender_id = event.get_sender_id()
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                return None
-            chars = await get_ef_characters(session, user)
-            if not chars:
-                return []
-
-            results = []
-            for char in chars:
-                cred = CRED(cred=user.cred, token=user.cred_token)
-                try:
-                    result = await call_api_with_refresh(
-                        user, SklandAPI.endfield_sign, cred, char.role_id, char.channel_master_id
-                    )
-                    resource_info_map = result.resourceInfoMap or {}
-                    award_ids = result.awardIds or []
-                    award_lines = []
-                    for award in award_ids:
-                        info = resource_info_map.get(award.id)
-                        if info:
-                            name = info.name
-                            count = info.count
-                        else:
-                            name = "未知物品"
-                            count = 0
-                        award_lines.append(f"  {name} x{count}")
-                    awards_text = "\n".join(award_lines) if award_lines else "  (无奖励信息)"
-                    results.append(f"✅ {char.nickname} 签到成功, 获得:\n📦{awards_text}")
-                except Exception as e:
-                    error_msg = self._format_error(e)
-                    if "请勿重复签到" in error_msg or "已签到" in error_msg:
-                        results.append(f"ℹ️ {char.nickname} 已签到")
-                    else:
-                        results.append(f"❌ {char.nickname} 签到失败: {error_msg}")
-                await session.commit()
-            return results
+            results = await (
+                accounts.do_ark_sign if game == "arknights" else accounts.do_ef_sign
+            )(session, sender_id)
+        if results is None:
+            yield event.plain_result(sk("未绑定森空岛账号."))
+        elif not results:
+            name = "Arknights" if game == "arknights" else "EndField"
+            yield event.plain_result(sk(f"未找到绑定的[{name}]角色."))
+        else:
+            yield event.plain_result(sk("\n\n".join(results)))
 
     @sk.command("arksign")
     async def cmd_arksign(self, event: AstrMessageEvent):
         """明日方舟签到  用法: /sk arksign"""
-        results = await self._do_ark_sign(event)
-        if results is None:
-            yield event.plain_result(self._sk("未绑定森空岛账号."))
-            return
-        if not results:
-            yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-            return
-        yield event.plain_result(self._sk("\n\n".join(results)))
+        async for r in self._sign(event, "arknights"):
+            yield r
 
     @sk.command("efsign")
     async def cmd_efsign(self, event: AstrMessageEvent):
         """终末地签到  用法: /sk efsign"""
-        results = await self._do_ef_sign(event)
-        if results is None:
-            yield event.plain_result(self._sk("未绑定森空岛账号."))
-            return
-        if not results:
-            yield event.plain_result(self._sk("未找到绑定的[EndField]角色."))
-            return
-        yield event.plain_result(self._sk("\n\n".join(results)))
+        async for r in self._sign(event, "endfield"):
+            yield r
 
     @sk.command("sign")
     async def cmd_sign(self, event: AstrMessageEvent):
         """一键签到所有游戏  用法: /sk sign"""
-        all_results: list[str] = []
-
-        ark_results = await self._do_ark_sign(event)
-        if ark_results is None:
-            yield event.plain_result(self._sk("未绑定森空岛账号."))
-            return
-        if ark_results:
-            all_results.append("[Arknights]")
-            all_results.extend(ark_results)
-
-        ef_results = await self._do_ef_sign(event)
-        if ef_results is None:
-            yield event.plain_result(self._sk("未绑定森空岛账号."))
-            return
-        if ef_results:
-            if all_results:
-                all_results.append("")  # 仅用一个空行分隔两个游戏区块
-            all_results.append("[EndField]")
-            all_results.extend(ef_results)
-
-        if not all_results:
-            yield event.plain_result(self._sk("未找到任何可签到的角色."))
-            return
-
-        # 使用单换行拼接，避免角色之间出现多余空行
-        yield event.plain_result(self._sk("\n".join(all_results)))
-
-    # ==================== COS 图片 ====================
-
-    @sk.command("cos")
-    async def cmd_cos(self, event: AstrMessageEvent, name: str = ""):
-        """森空岛 COS 图片  用法: /sk cos [角色名]
-
-        不带角色名时随机获取一张 cosplay 图片；
-        带角色名时搜索该角色相关的 cosplay 图片。
-        """
         sender_id = event.get_sender_id()
         async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                return
+            ark_results = await accounts.do_ark_sign(session, sender_id)
+            ef_results = await accounts.do_ef_sign(session, sender_id)
 
-            try:
-                images = await fetch_cos_images(user.cred, keyword=name)
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(f"获取失败: {e}"))
-                return
+        if ark_results is None or ef_results is None:
+            yield event.plain_result(sk("未绑定森空岛账号."))
+            return
 
-            if not images:
-                if name:
-                    yield event.plain_result(
-                        self._sk(f"未找到 '{name}' 相关的 COS 图片，该角色可能没有 COS 投稿。")
-                    )
-                else:
-                    yield event.plain_result(
-                        self._sk("未获取到 COS 图片。\n可能原因：\n1. 森空岛社区 API 暂时不可用\n2. COS 标签数据为空\n3. API 响应结构变更\n请查看 AstrBot 日志获取详细调试信息。")
-                    )
-                return
-
-            # 只取第一张返回（fetch_cos_images 已按热度排序并从 Top-N 随机）
-            entry = images[0]
-            image_url = entry["url"]
-            post_url = entry.get("post_url", "")
-            author = entry.get("author", "")
-            title = entry.get("title", "")
-            like_count = entry.get("like_count", 0)
-            view_count = entry.get("view_count", 0)
-
-            # 构建底部信息行
-            info_lines: list[str] = []
-            if author:
-                info_lines.append(f"作者: {author}")
-            if title:
-                info_lines.append(f"标题: {title}")
-            if like_count or view_count:
-                info_lines.append(f"👍 {like_count}  👁 {view_count}")
-            if post_url:
-                info_lines.append(f"来源: {post_url}")
-            footer = "\n".join(info_lines) if info_lines else ""
-
-            try:
-                local_path = await _download_image(image_url)
-                yield event.image_result(local_path)
-                if footer:
-                    yield event.plain_result(self._sk(footer))
-            except Exception as e:
-                logger.warning(f"[Skland] 下载 COS 图片失败: {e}, 尝试直接返回 URL")
-                if footer:
-                    yield event.plain_result(self._sk(f"图片获取失败\n{footer}"))
-                else:
-                    yield event.plain_result(self._sk(f"图片获取失败: {e}"))
+        all_results: list[str] = []
+        if ark_results:
+            all_results.append("### Arknights")
+            all_results.extend(ark_results)
+        if ef_results:
+            if all_results:
+                all_results.append("")
+            all_results.append("### EndField")
+            all_results.extend(ef_results)
+        if not all_results:
+            yield event.plain_result(sk("未找到任何可签到的角色."))
+            return
+        yield event.plain_result(sk("\n".join(all_results)))
 
     # ==================== 纯文本看板 ====================
 
     @sk.command("arkmr")
     async def cmd_arkmr(self, event: AstrMessageEvent):
         """明日方舟看板  用法: /sk arkmr"""
-        sender_id = event.get_sender_id()
-        await self._ensure_user_umo(event)
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                return
-            char = await get_default_ark_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-                return
-
-            cred = CRED(cred=user.cred, token=user.cred_token)
-            try:
-                card_data = await call_api_with_refresh(
-                    user, SklandAPI.ark_card, cred, str(char.uid)
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                return
-
-            lines = self._format_arkmr(card_data)
-            yield event.plain_result(self._sk("\n".join(lines)))
-
-    def _format_arkmr(self, card) -> list[str]:
-        """格式化明日方舟看板"""
-        s = card.status
-        ap = s.ap
-        now_ts = datetime.now().timestamp()
-
-        # 理智
-        ap_now = ap.ap_now
-        if ap_now >= ap.max:
-            ap_str = f"{ap_now} / {ap.max}  (已满)"
-        else:
-            recover_secs = max(0, ap.completeRecoveryTime - now_ts)
-            ap_str = f"{ap_now} / {ap.max}  ({self._fmt_time(recover_secs)})"
-
-        # 公招：只统计真正进行中的招募（state!=1 且 startTs>0 说明已放置标签）
-        finished = card.recruit_finished
-        total_r = len(card.recruit)
-        active_count = sum(
-            1 for r in card.recruit
-            if r.state != 1 and r.startTs > 0
-        )
-        if total_r == 0 or active_count == 0:
-            recruit_str = "暂未公招"
-        else:
-            active_finishes = [
-                r.finishTs for r in card.recruit
-                if r.state != 1 and r.startTs > 0 and r.finishTs > now_ts
-            ]
-            if active_finishes:
-                earliest = min(active_finishes)
-                remain = self._fmt_time(earliest - now_ts)
-                recruit_str = f"{finished}/{total_r} ✓ ({remain})"
-            else:
-                recruit_str = f"{finished}/{total_r} ✓"
-
-        # 剿灭
-        c = card.campaign
-        if c.reward.total > 0:
-            jm_str = f"已领取 {c.reward.current} / {c.reward.total}"
-        else:
-            jm_str = "无记录"
-
-        # 每日/每周
-        daily = card.routine.daily
-        weekly = card.routine.weekly
-
-        # 训练室：空闲单行，进行中拆分为两行
-        training = getattr(card.building, "training", None) if card.building else None
-        if training and training.trainee and training.trainee.targetSkill != -1:
-            char_info = card.charInfoMap.get(training.trainee.charId)
-            trainee_name = char_info.name if char_info else "未知"
-            skill_name = training.training_state
-            remain = max(0, training.remainSecs)
-            train_lines = [
-                f"  训练: {trainee_name} {skill_name}",
-                f"     剩余 {self._fmt_time(remain)}",
-            ]
-        else:
-            train_lines = [f"  训练: 空闲中"]
-
-        lines = [
-            f"═ {s.name}",
-            f"  理智:    {ap_str}",
-            f"  公招:    {recruit_str}",
-            f"  剿灭:    {jm_str}",
-            f"  每日:    {daily.current} / {daily.total}",
-            f"  每周:    {weekly.current} / {weekly.total}",
-            *train_lines,
-        ]
-        return lines
+        async for r in boards.cmd_board(self, event, "arknights"):
+            yield r
 
     @sk.command("efmr")
     async def cmd_efmr(self, event: AstrMessageEvent):
         """终末地看板  用法: /sk efmr"""
-        sender_id = event.get_sender_id()
-        await self._ensure_user_umo(event)
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                return
-            char = await get_default_ef_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[EndField]角色."))
-                return
-
-            cred = CRED(cred=user.cred, token=user.cred_token)
-            try:
-                skland_uid = user.user_id or sender_id
-                card_data = await call_api_with_refresh(
-                    user, SklandAPI.endfield_card, cred, skland_uid, char
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                return
-
-            lines = self._format_efmr(card_data)
-            yield event.plain_result(self._sk("\n".join(lines)))
-
-    def _format_efmr(self, card) -> list[str]:
-        """格式化终末地看板"""
-        base = card.base
-        dungeon = card.dungeon
-        dm = card.dailyMission
-        wm = card.weeklyMission
-        now_ts = datetime.now().timestamp()
-
-        # 理智
-        try:
-            cur_ap = int(dungeon.curStamina) if dungeon.curStamina else 0
-            max_ap = int(dungeon.maxStamina) if dungeon.maxStamina else 1
-            max_ts = float(dungeon.maxTs) if dungeon.maxTs else now_ts
-            remain_secs = max(0, max_ts - now_ts)
-            if remain_secs <= 0:
-                ap_str = f"{cur_ap} / {max_ap}  (已满)"
-            else:
-                ap_str = f"{cur_ap} / {max_ap}  ({self._fmt_time(remain_secs)})"
-        except Exception:
-            ap_str = "未知"
-
-        # 每日/每周
-        daily_str = f"活跃度 {dm.dailyActivation} / {dm.maxDailyActivation}"
-        weekly_str = f"每周事务 {wm.score} / {wm.total}"
-
-        # 据点票券
-        domain_lines = []
-        for domain in card.domain:
-            name = domain.name or "未知据点"
-            mgr = domain.moneyMgr
-            if mgr:
-                try:
-                    total = int(mgr.total) if mgr.total else 0
-                    count = int(mgr.count) if mgr.count else 0
-                    domain_lines.append(f"  {name}:  {count} / {total}")
-                except Exception:
-                    domain_lines.append(f"  {name}:  数据异常")
-
-        lines = [
-            f"═ {base.name}",
-            f"  理智:      {ap_str}",
-            f"  每日任务:  {daily_str}",
-            f"  每周任务:  {weekly_str}",
-        ]
-        if domain_lines:
-            lines.append("  据点票券:")
-            lines.extend(domain_lines)
-        return lines
+        async for r in boards.cmd_board(self, event, "endfield"):
+            yield r
 
     @sk.command("mr")
     async def cmd_mr(self, event: AstrMessageEvent):
         """综合看板(管理员)  用法: /sk mr"""
-        sender_id = event.get_sender_id()
-        await self._ensure_user_umo(event)
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                return
-
-            # 分别收集两个游戏的输出，只在真正需要时插入空行
-            ark_lines: list[str] = []
-            ef_lines: list[str] = []
-
-            # 方舟
-            ark_char = await get_default_ark_character(session, user)
-            if ark_char:
-                cred = CRED(cred=user.cred, token=user.cred_token)
-                try:
-                    ark_card = await call_api_with_refresh(
-                        user, SklandAPI.ark_card, cred, str(ark_char.uid)
-                    )
-                    ark_lines.append("[Arknights]")
-                    ark_lines.extend(self._format_arkmr(ark_card))
-                except Exception as e:
-                    ark_lines.append(f"[Arknights]{self._format_error(e)}")
-                await session.commit()
-            else:
-                ark_lines.append("[Arknights]未绑定角色")
-
-            # 终末地
-            ef_char = await get_default_ef_character(session, user)
-            if ef_char:
-                cred = CRED(cred=user.cred, token=user.cred_token)
-                try:
-                    skland_uid = user.user_id or sender_id
-                    ef_card = await call_api_with_refresh(
-                        user, SklandAPI.endfield_card, cred, skland_uid, ef_char
-                    )
-                    ef_lines.append("[EndField]")
-                    ef_lines.extend(self._format_efmr(ef_card))
-                except Exception as e:
-                    ef_lines.append(f"[EndField]{self._format_error(e)}")
-                await session.commit()
-            else:
-                ef_lines.append("[EndField]未绑定角色")
-
-            # 合并：标题 + 方舟 + （如有需要）空行 + 终末地
-            final_lines = ["══^森空岛综合看板^══"]
-            final_lines.extend(ark_lines)
-            if ark_lines and ef_lines:
-                final_lines.append("")  # 仅用一个空行分隔两个游戏区块
-            final_lines.extend(ef_lines)
-            yield event.plain_result(self._sk("\n".join(final_lines)))
+        async for r in boards.cmd_mr(self, event):
+            yield r
 
     # ==================== 卡片渲染 ====================
 
     def _get_bg_path(self, game: str) -> str:
         """获取卡片背景图片路径；game 为 'ark' 或 'endfield'"""
+        from .config import RES_DIR
+
         base = self.data_dir.parent / "resources" / "images" / "background"
-        if game == "endfield":
-            path = base / "endfield" / "default_bg.jpg"
-        else:
-            path = base / "bg.jpg"
+        path = base / ("endfield/default_bg.jpg" if game == "endfield" else "bg.jpg")
         if path.exists():
             return str(path)
-        # fallback: 使用插件包内资源
-        from .config import RES_DIR
-        if game == "endfield":
-            return str(RES_DIR / "images" / "background" / "endfield" / "default_bg.jpg")
-        return str(RES_DIR / "images" / "background" / "bg.jpg")
+        return str(
+            RES_DIR
+            / "images/background"
+            / ("endfield/default_bg.jpg" if game == "endfield" else "bg.jpg")
+        )
 
     @sk.command("arkcard")
     async def cmd_arkcard(self, event: AstrMessageEvent):
         """明日方舟卡片  用法: /sk arkcard"""
-        sender_id = event.get_sender_id()
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ark_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在渲染卡片，请稍候..."))
-
-            cred = CRED(cred=user.cred, token=user.cred_token)
-            try:
-                card_data = await call_api_with_refresh(
-                    user, SklandAPI.ark_card, cred, str(char.uid)
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            try:
-                bg_path = self._get_bg_path("ark")
-                image_path = await render_ark_card(self, card_data, bg_path)
-                yield event.image_result(image_path)
-            except Exception as e:
-                logger.exception(f"[Skland] 渲染方舟卡片失败: {e}")
-                yield event.plain_result(self._sk(f"卡片渲染失败: {e}"))
-            event.stop_event()
+        async for r in cards.cmd_card(self, event, "arknights"):
+            yield r
 
     @sk.command("efcard")
     async def cmd_efcard(self, event: AstrMessageEvent):
         """终末地卡片  用法: /sk efcard"""
-        sender_id = event.get_sender_id()
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ef_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[EndField]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在渲染卡片，请稍候..."))
-
-            cred = CRED(cred=user.cred, token=user.cred_token)
-            try:
-                skland_uid = user.user_id or sender_id
-                card_data = await call_api_with_refresh(
-                    user, SklandAPI.endfield_card, cred, skland_uid, char
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            try:
-                bg_path = self._get_bg_path("endfield")
-                image_path = await render_ef_card(self, card_data, bg_path)
-                yield event.image_result(image_path)
-            except Exception as e:
-                logger.exception(f"[Skland] 渲染终末地卡片失败: {e}")
-                yield event.plain_result(self._sk(f"卡片渲染失败: {e}"))
-            event.stop_event()
-
-    # ==================== 肉鸽战绩 ====================
-
-    def _get_rogue_bg_path(self, rogue_id: str = "") -> str:
-        """获取肉鸽背景图片路径"""
-        from .config import RES_DIR
-
-        rogue_bg_map = {
-            "rogue_1": RES_DIR / "images" / "background" / "rogue" / "pic_rogue_1_KV1.png",
-            "rogue_2": RES_DIR / "images" / "background" / "rogue" / "pic_rogue_2_50.png",
-            "rogue_3": RES_DIR / "images" / "background" / "rogue" / "pic_rogue_3_KV2.png",
-            "rogue_4": RES_DIR / "images" / "background" / "rogue" / "pic_rogue_4_47.png",
-            "rogue_5": RES_DIR / "images" / "background" / "rogue" / "pic_rogue_5_KV1.png",
-        }
-        path = rogue_bg_map.get(rogue_id)
-        if path and path.exists():
-            return str(path)
-        # fallback 到默认背景
-        default = RES_DIR / "images" / "background" / "rogue" / "kv_epoque14.png"
-        return str(default) if default.exists() else self._get_bg_path("ark")
-
-    @sk.command("rogue")
-    async def cmd_rogue(self, event: AstrMessageEvent, topic: str = ""):
-        """明日方舟肉鸽战绩  用法: /sk rogue [主题名]
-
-        主题名可选：傀影、水月、萨米、萨卡兹、界园
-        不带主题名时使用默认主题。
-        """
-        sender_id = event.get_sender_id()
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ark_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在获取肉鸽战绩，请稍候..."))
-
-            # 解析主题
-            topic_id = ""
-            if topic:
-                try:
-                    topic_id = Topics(topic).topic_id
-                except Exception:
-                    yield event.plain_result(self._sk(f"未知主题: {topic}，使用默认主题"))
-
-            cred = CRED(cred=user.cred, token=user.cred_token, userId=str(user.user_id or ""))
-            try:
-                rogue_data = await call_api_with_refresh(
-                    user, SklandAPI.get_rogue, cred, str(char.uid), topic_id
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            try:
-                bg_path = self._get_rogue_bg_path(rogue_data.topic)
-                image_path = await render_rogue_card(self, rogue_data, bg_path)
-                yield event.image_result(image_path)
-            except Exception as e:
-                logger.exception(f"[Skland] 渲染肉鸽卡片失败: {e}")
-                yield event.plain_result(self._sk(f"肉鸽卡片渲染失败: {e}"))
-            event.stop_event()
-
-    @sk.command("rginfo")
-    async def cmd_rginfo(self, event: AstrMessageEvent, record_id: int = 1, favored: bool = False):
-        """明日方舟肉鸽战绩详情  用法: /sk rginfo [记录ID] [--favored]
-
-        需要先执行 /sk rogue 获取战绩数据。
-        record_id: 记录序号（从1开始）
-        --favored: 查看珍藏记录
-        """
-        sender_id = event.get_sender_id()
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ark_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在获取肉鸽详情，请稍候..."))
-
-            # 获取肉鸽数据（与 rogue 命令相同）
-            cred = CRED(cred=user.cred, token=user.cred_token, userId=str(user.user_id or ""))
-            try:
-                rogue_data = await call_api_with_refresh(
-                    user, SklandAPI.get_rogue, cred, str(char.uid), ""
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            try:
-                bg_path = self._get_rogue_bg_path(rogue_data.topic)
-                image_path = await render_rogue_info(self, rogue_data, bg_path, record_id, favored)
-                yield event.image_result(image_path)
-            except Exception as e:
-                logger.exception(f"[Skland] 渲染肉鸽详情失败: {e}")
-                yield event.plain_result(self._sk(f"肉鸽详情渲染失败: {e}"))
-            event.stop_event()
-
-    # ==================== 抽卡记录 ====================
-
-    @sk.command("gacha")
-    async def cmd_gacha(self, event: AstrMessageEvent):
-        """明日方舟抽卡记录  用法: /sk gacha"""
-        sender_id = event.get_sender_id()
-        gacha_render_max = 30  # 每页最多渲染卡池数
-
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ark_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[Arknights]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在获取抽卡记录，请稍候..."))
-
-            # 获取官网登录凭证链
-            try:
-                grant_code = await SklandLoginAPI.get_grant_code(user.access_token, 1)
-                role_token = await SklandLoginAPI.get_role_token_by_uid(char.uid, grant_code)
-                ak_cookie = await SklandLoginAPI.get_ak_cookie(role_token)
-            except Exception as e:
-                logger.exception(f"[Skland] 获取抽卡凭证失败: {e}")
-                yield event.plain_result(self._sk(f"获取抽卡凭证失败: {e}"))
-                event.stop_event()
-                return
-
-            # 获取卡池类别并拉取记录
-            try:
-                categories = await SklandAPI.get_gacha_categories(char.uid, role_token, user.access_token, ak_cookie)
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            all_gacha_records_flat: list[GachaInfo] = []
-            for cate in categories:
-                count_before = len(all_gacha_records_flat)
-                try:
-                    async for record in get_all_gacha_records(char, cate, user.access_token, role_token, ak_cookie):
-                        all_gacha_records_flat.append(record)
-                except Exception as e:
-                    logger.warning(f"[Skland] 获取类别 {cate.name} 抽卡记录失败: {e}")
-                    continue
-                count_after = len(all_gacha_records_flat)
-                logger.debug(
-                    f"[Skland] 角色 {char.nickname} 类别 {cate.name} 新增 {count_after - count_before} 条记录"
-                )
-
-            # 读取已有记录并去重
-            existing_records = await get_gacha_records(session, user.id, char.uid)
-            existing_set = {(r.gacha_ts, r.pos) for r in existing_records}
-
-            record_to_save: list[GachaRecord] = []
-            for gacha_record in all_gacha_records_flat:
-                record = GachaRecord(
-                    uid=user.id,
-                    char_pk_id=char.id,
-                    char_uid=char.uid,
-                    pool_id=gacha_record.poolId,
-                    pool_name=gacha_record.poolName,
-                    char_id=gacha_record.charId,
-                    char_name=gacha_record.charName,
-                    rarity=gacha_record.rarity,
-                    is_new=gacha_record.isNew,
-                    gacha_ts=gacha_record.gacha_ts_sec,
-                    pos=gacha_record.pos,
-                )
-                if (int(gacha_record.gacha_ts_sec), gacha_record.pos) not in existing_set:
-                    record_to_save.append(record)
-
-            # 先保存新记录到数据库（避免后续 call_api_with_refresh 中的 commit 导致新记录遗漏）
-            if record_to_save:
-                session.add_all(record_to_save)
-                await session.commit()
-                logger.info(f"[Skland] 保存 {len(record_to_save)} 条新抽卡记录")
-
-            all_records = existing_records + record_to_save
-
-        # 获取角色信息用于渲染（新开 session，避免与上面的 session 状态纠缠）
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            char = await get_default_ark_character(session, user)
-            cred = CRED(cred=user.cred, token=user.cred_token)
-            try:
-                user_info = await call_api_with_refresh(user, SklandAPI.ark_card, cred, str(char.uid))
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-        # 重新读取所有记录并渲染（再次新开 session）
-        async with await get_session() as session:
-            all_records = await get_gacha_records(session, user.id, char.uid)
-            gacha_data_grouped = group_gacha_records(all_records)
-
-            if not gacha_data_grouped.pools:
-                yield event.plain_result(self._sk("未找到抽卡记录。"))
-                event.stop_event()
-                return
-
-            pools_slice = gacha_data_grouped.pools
-            if len(pools_slice) > gacha_render_max:
-                yield event.plain_result(self._sk("抽卡记录过多，将分多张图片发送..."))
-                for i in range(0, len(pools_slice), gacha_render_max):
-                    try:
-                        image_path = await render_gacha_history(
-                            self,
-                            gacha_data_grouped,
-                            char,
-                            user_info.status,
-                            i,
-                            i + gacha_render_max,
-                        )
-                        yield event.image_result(image_path)
-                    except Exception as e:
-                        logger.exception(f"[Skland] 渲染抽卡记录第 {i // gacha_render_max + 1} 页失败: {e}")
-                        yield event.plain_result(self._sk(f"渲染第 {i // gacha_render_max + 1} 页失败: {e}"))
-            else:
-                try:
-                    image_path = await render_gacha_history(self, gacha_data_grouped, char, user_info.status)
-                    yield event.image_result(image_path)
-                except Exception as e:
-                    logger.exception(f"[Skland] 渲染抽卡记录失败: {e}")
-                    yield event.plain_result(self._sk(f"抽卡记录渲染失败: {e}"))
-
-            event.stop_event()
-
-    @sk.command("efgacha")
-    async def cmd_efgacha(self, event: AstrMessageEvent):
-        """终末地抽卡记录  用法: /sk efgacha"""
-        sender_id = event.get_sender_id()
-        ef_gacha_render_max = 5  # 每页最多渲染卡池数
-
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            if not user:
-                yield event.plain_result(self._sk("未绑定森空岛账号."))
-                event.stop_event()
-                return
-            char = await get_default_ef_character(session, user)
-            if not char:
-                yield event.plain_result(self._sk("未找到绑定的[EndField]角色."))
-                event.stop_event()
-                return
-
-            yield event.plain_result(self._sk("正在获取终末地抽卡记录，请稍候..."))
-
-            # 获取官网登录凭证
-            try:
-                grant_code = await SklandLoginAPI.get_grant_code(user.access_token, 1)
-                role_token = await SklandLoginAPI.get_role_token_by_uid(char.uid, grant_code)
-            except Exception as e:
-                logger.exception(f"[Skland] 获取抽卡凭证失败: {e}")
-                yield event.plain_result(self._sk(f"获取抽卡凭证失败: {e}"))
-                event.stop_event()
-                return
-
-            # 获取所有卡池类型的记录
-            all_ef_records: list[GachaRecord] = []
-            existing_records = await get_gacha_records(session, user.id, char.uid)
-            existing_set = {(r.gacha_ts, r.pos) for r in existing_records}
-
-            pool_types = [EndfieldPoolType.STANDARD, EndfieldPoolType.SPECIAL, EndfieldPoolType.BEGINNER, EndfieldPoolType.WEAPON]
-            for pool_type in pool_types:
-                try:
-                    records = await get_all_ef_gacha_records(char, pool_type, role_token, concurrency=8)
-                    for info in records:
-                        record = GachaRecord(
-                            uid=user.id,
-                            char_pk_id=char.id,
-                            char_uid=char.uid,
-                            app_code="endfield",
-                            item_type="weapon" if pool_type == EndfieldPoolType.WEAPON else "char",
-                            pool_id=info.poolId,
-                            pool_name=info.poolName,
-                            char_id=info.item_id,
-                            char_name=info.item_name,
-                            rarity=info.rarity,
-                            is_new=info.isNew,
-                            is_free=getattr(info, "isFree", False),
-                            gacha_ts=info.gacha_ts_sec,
-                            pos=info.seq_id_int,
-                        )
-                        all_ef_records.append(record)
-                        if (record.gacha_ts, record.pos) not in existing_set:
-                            existing_set.add((record.gacha_ts, record.pos))
-                            session.add(record)
-                except Exception as e:
-                    logger.warning(f"[Skland] 获取终末地 {pool_type.value} 池记录失败: {e}")
-                    continue
-
-            # 先提交新记录（渲染失败也不影响已保存的数据）
-            await session.commit()
-
-        # 重新读取所有记录并渲染（新开 session）
-        async with await get_session() as session:
-            user = await get_user_by_platform(session, sender_id)
-            char = await get_default_ef_character(session, user)
-            all_records = await get_gacha_records(session, user.id, char.uid)
-
-            # 获取角色信息用于渲染
-            try:
-                skland_uid = user.user_id or sender_id
-                cred = CRED(cred=user.cred, token=user.cred_token)
-                player_info = await call_api_with_refresh(
-                    user, SklandAPI.endfield_card, cred, skland_uid, char
-                )
-                await session.commit()
-            except Exception as e:
-                yield event.plain_result(self._sk(self._format_error(e)))
-                event.stop_event()
-                return
-
-            # 构建 PlayerBase 用于渲染
-            from .schemas import PlayerBase
-            player = PlayerBase(
-                name=player_info.base.name,
-                avatarUrl=player_info.base.avatarUrl,
-                level=player_info.base.level,
-                uid=player_info.base.uid,
-            )
-
-            # 分组并渲染
-            gacha_data_grouped = group_ef_gacha_records(all_records)
-
-            if not gacha_data_grouped.all_pools:
-                yield event.plain_result(self._sk("未找到终末地抽卡记录。"))
-                event.stop_event()
-                return
-
-            pools_slice = gacha_data_grouped.all_pools
-            if len(pools_slice) > ef_gacha_render_max:
-                yield event.plain_result(self._sk("抽卡记录过多，将分多张图片发送..."))
-                for i in range(0, len(pools_slice), ef_gacha_render_max):
-                    try:
-                        image_path = await render_ef_gacha_history(
-                            self,
-                            gacha_data_grouped,
-                            player,
-                            char,
-                            i,
-                            i + ef_gacha_render_max,
-                        )
-                        yield event.image_result(image_path)
-                    except Exception as e:
-                        logger.exception(f"[Skland] 渲染终末地抽卡第 {i // ef_gacha_render_max + 1} 页失败: {e}")
-                        yield event.plain_result(self._sk(f"渲染第 {i // ef_gacha_render_max + 1} 页失败: {e}"))
-            else:
-                try:
-                    image_path = await render_ef_gacha_history(self, gacha_data_grouped, player, char)
-                    yield event.image_result(image_path)
-                except Exception as e:
-                    logger.exception(f"[Skland] 渲染终末地抽卡记录失败: {e}")
-                    yield event.plain_result(self._sk(f"终末地抽卡记录渲染失败: {e}"))
-
-            event.stop_event()
+        async for r in cards.cmd_card(self, event, "endfield"):
+            yield r
 
     # ==================== 公招推荐 ====================
 
     @sk.command("recruit")
     async def cmd_recruit(self, event: AstrMessageEvent):
         """明日方舟公开招募标签推荐  用法: /sk recruit [标签1 标签2 ...] 或直接发送截图"""
-        raw_tags: list[str] = []
-        image_url: str | None = None
-
-        # 1. 尝试从消息链中提取图片
-        # 使用 convert_to_file_path() 统一转换为本地路径，
-        # 自动处理 QQ 的 file_id、网络 URL、base64 等各种格式
-        for comp in event.get_messages():
-            if isinstance(comp, Comp.Image):
-                try:
-                    image_url = await comp.convert_to_file_path()
-                    if image_url:
-                        break
-                except Exception:
-                    logger.warning("[Skland] convert_to_file_path 失败，尝试 fallback 到 url/file")
-                    image_url = comp.url or comp.file
-                    if image_url:
-                        break
-
-        # 2. 尝试从文字参数中提取标签
-        msg_str = event.get_message_str()
-        # 去掉命令前缀 "/sk recruit" 或 "/sk 公招"
-        parts = msg_str.split()
-        # 找到 "recruit" 或 "公招" 后的所有参数
-        cmd_idx = -1
-        for i, p in enumerate(parts):
-            if p in ("recruit", "公招", "/sk"):
-                if p == "/sk" and i + 1 < len(parts) and parts[i + 1] in ("recruit", "公招"):
-                    cmd_idx = i + 1
-                    break
-                elif p in ("recruit", "公招"):
-                    cmd_idx = i
-                    break
-        if cmd_idx >= 0:
-            raw_tags = parts[cmd_idx + 1:]
-
-        # 3. 分支处理：图片识别 vs 文字输入
-        if image_url and not raw_tags:
-            # LLM 视觉识别
-            try:
-                yield event.plain_result(self._sk("🔍 正在识别公招截图中的标签..."))
-                vision_result = await recognize_tags_from_image(self.context, image_url)
-                raw_tags = vision_result.tags
-                logger.info(f"[Skland] LLM 识别公招标签: {raw_tags}")
-            except Exception as e:
-                logger.exception(f"[Skland] 公招图片识别失败: {e}")
-                yield event.plain_result(self._sk(f"❌ 图片识别失败: {e}\n请尝试直接输入标签，如：/sk recruit 近卫 输出 群攻"))
-                event.stop_event()
-                return
-
-        # 4. 校验输入
-        if not raw_tags:
-            usage = (
-                "【公招推荐】\n"
-                "用法1（文字）: /sk recruit 近卫 输出 群攻\n"
-                "用法2（截图）: /sk recruit + [附带公招截图]\n"
-                "\n支持标签：\n"
-                "资质: 新手 | 资深干员 | 高级资深干员\n"
-                "位置: 远程位 | 近战位\n"
-                "职业: 先锋 | 近卫 | 狙击 | 重装 | 医疗 | 辅助 | 术师 | 特种\n"
-                "词缀: 治疗 | 输出 | 支援 | 群攻 | 减速 | 生存 | 防护\n"
-                "      削弱 | 位移 | 控场 | 爆发 | 召唤 | 快速复活 | 费用回复 | 支援机械"
-            )
-            yield event.plain_result(self._sk(usage))
-            event.stop_event()
-            return
-
-        if len(raw_tags) != RECRUIT_TAG_COUNT:
-            yield event.plain_result(
-                self._sk(f"⚠️ 公招界面固定显示 {RECRUIT_TAG_COUNT} 个标签，你提供了 {len(raw_tags)} 个。继续计算，但结果可能不准确。")
-            )
-
-        # 5. 标准化标签
-        normalized = normalize_tags(raw_tags)
-        if not normalized:
-            yield event.plain_result(
-                self._sk(f"❌ 无法识别任何有效标签，输入: {' | '.join(raw_tags)}\n请检查拼写或尝试截图识别。")
-            )
-            event.stop_event()
-            return
-
-        # 6. 计算推荐
-        try:
-            combos = calculate_combinations(normalized)
-            report = format_recommendation(combos, raw_tags)
-            yield event.plain_result(self._sk(report))
-        except Exception as e:
-            logger.exception(f"[Skland] 公招计算失败: {e}")
-            yield event.plain_result(self._sk(f"❌ 公招计算出错: {e}"))
-
-        event.stop_event()
-
-    # ==================== 体力预警 ====================
-
-    async def _ensure_user_umo(self, event: AstrMessageEvent):
-        """确保用户的 UMO 已记录到数据库，用于定时任务发消息
-
-        每个命令入口都会调用，已绑定用户会自动更新 UMO。
-        """
-        sender_id = event.get_sender_id()
-        umo = event.unified_msg_origin
-        try:
-            async with await get_session() as session:
-                user = await get_user_by_platform(session, sender_id)
-                if user and user.umo != umo:
-                    user.umo = umo
-                    await session.commit()
-        except Exception as e:
-            logger.debug(f"[Skland] 保存 UMO 失败: {e}")
-
-    def _start_stamina_alert_loop(self):
-        """启动体力预警后台轮询任务"""
-        if self._alert_task and not self._alert_task.done():
-            return
-        self._alert_stop_event.clear()
-        self._alert_task = asyncio.create_task(self._stamina_alert_loop())
-        logger.info("[Skland] 体力预警轮询已启动，间隔 1 小时")
-
-    async def _stamina_alert_loop(self):
-        """体力预警主循环：每小时检查一次所有绑定用户的体力
-
-        流程：
-        1. 等待 30 秒让框架完全初始化
-        2. 循环执行检查，直到收到停止信号
-        3. 每次检查间隔 1 小时
-        """
-        await asyncio.sleep(30)
-        while not self._alert_stop_event.is_set():
-            try:
-                await self._check_all_stamina()
-            except Exception as e:
-                logger.exception(f"[Skland] 体力预警检查异常: {e}")
-            # 等待 1 小时或直到停止事件触发
-            try:
-                await asyncio.wait_for(self._alert_stop_event.wait(), timeout=3600)
-            except asyncio.TimeoutError:
-                pass
-
-    async def _check_all_stamina(self):
-        """检查所有已保存 UMO 的用户的体力状态"""
-        async with await get_session() as session:
-            users = await get_all_users_with_umos(session)
-        if not users:
-            return
-        logger.info(f"[Skland] 体力预警：开始检查 {len(users)} 个用户")
-        for user in users:
-            try:
-                await self._check_user_stamina(user)
-            except Exception as e:
-                logger.warning(f"[Skland] 检查用户 {user.platform_user_id} 体力失败: {e}")
-        logger.info("[Skland] 体力预警：本轮检查完成")
-
-    async def _check_user_stamina(self, user: SkUser):
-        """检查单个用户的所有角色体力"""
-        async with await get_session() as session:
-            # 明日方舟角色
-            ark_chars = await get_ark_characters(session, user)
-            for char in ark_chars:
-                await self._check_ark_stamina(session, user, char)
-            # 终末地角色
-            ef_chars = await get_ef_characters(session, user)
-            for char in ef_chars:
-                await self._check_ef_stamina(session, user, char)
-            await session.commit()
-
-    async def _check_ark_stamina(self, session, user: SkUser, char: Character):
-        """检查明日方舟角色理智，超过阈值时发送预警
-
-        预警逻辑：
-        - 理智 >= 90% 且未预警 → 发送消息并标记已预警
-        - 理智 < 90% 且已预警 → 重置预警状态
-        """
-        cred = CRED(cred=user.cred, token=user.cred_token)
-        try:
-            card = await call_api_with_refresh(
-                user, SklandAPI.ark_card, cred, str(char.uid)
-            )
-        except Exception as e:
-            logger.debug(f"[Skland] 获取方舟看板失败 ({char.nickname}): {e}")
-            return
-
-        ap = card.status.ap
-        ap_now = ap.ap_now
-        max_ap = ap.max
-        ratio = ap_now / max_ap if max_ap > 0 else 0
-
-        alert = await get_or_create_stamina_alert(session, user.id, char.uid, "arknights")
-
-        if ratio >= 0.9:
-            if not alert.alerted:
-                msg = (
-                    f"[Sklands 体力预警]\n"
-                    f"游戏：明日方舟\n"
-                    f"角色：{card.status.name}\n"
-                    f"理智：{ap_now}/{max_ap} ({ratio * 100:.0f}%)\n"
-                    f"理智已满或即将回满，请及时清理！"
-                )
-                chain = MessageChain()
-                chain.chain = [Comp.Plain(self._sk(msg))]
-                try:
-                    await self.context.send_message(user.umo, chain)
-                    alert.alerted = True
-                    logger.info(
-                        f"[Skland] 已发送方舟体力预警: {user.platform_user_id} / {card.status.name}"
-                    )
-                except Exception as e:
-                    logger.warning(f"[Skland] 发送预警消息失败: {e}")
-        else:
-            if alert.alerted:
-                alert.alerted = False
-                logger.debug(
-                    f"[Skland] 重置方舟预警状态: {user.platform_user_id} / {char.nickname}"
-                )
-        alert.last_check_time = int(datetime.now().timestamp())
-
-    async def _check_ef_stamina(self, session, user: SkUser, char: Character):
-        """检查终末地角色体力，超过阈值时发送预警"""
-        cred = CRED(cred=user.cred, token=user.cred_token)
-        try:
-            skland_uid = user.user_id or user.platform_user_id
-            card = await call_api_with_refresh(
-                user, SklandAPI.endfield_card, cred, skland_uid, char
-            )
-        except Exception as e:
-            logger.debug(f"[Skland] 获取终末地看板失败 ({char.nickname}): {e}")
-            return
-
-        dungeon = card.dungeon
-        try:
-            cur_ap = int(dungeon.curStamina) if dungeon.curStamina else 0
-            max_ap = int(dungeon.maxStamina) if dungeon.maxStamina else 1
-        except (ValueError, TypeError):
-            return
-
-        ratio = cur_ap / max_ap if max_ap > 0 else 0
-
-        alert = await get_or_create_stamina_alert(session, user.id, char.uid, "endfield")
-
-        if ratio >= 0.9:
-            if not alert.alerted:
-                msg = (
-                    f"[Sklands 体力预警]\n"
-                    f"游戏：终末地\n"
-                    f"角色：{card.base.name}\n"
-                    f"体力：{cur_ap}/{max_ap} ({ratio * 100:.0f}%)\n"
-                    f"体力已满或即将回满，请及时清理！"
-                )
-                chain = MessageChain()
-                chain.chain = [Comp.Plain(self._sk(msg))]
-                try:
-                    await self.context.send_message(user.umo, chain)
-                    alert.alerted = True
-                    logger.info(
-                        f"[Skland] 已发送终末地体力预警: {user.platform_user_id} / {card.base.name}"
-                    )
-                except Exception as e:
-                    logger.warning(f"[Skland] 发送预警消息失败: {e}")
-        else:
-            if alert.alerted:
-                alert.alerted = False
-                logger.debug(
-                    f"[Skland] 重置终末地预警状态: {user.platform_user_id} / {char.nickname}"
-                )
-        alert.last_check_time = int(datetime.now().timestamp())
-
-    # ==================== 工具方法 ====================
-
-    @staticmethod
-    def _fmt_time(seconds: float) -> str:
-        """格式化秒数为  xh xm"""
-        if seconds <= 0:
-            return "0m"
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        if hours > 0:
-            return f"{hours}h {minutes}m"
-        return f"{minutes}m"
+        async for r in recruit.cmd_recruit(self, event):
+            yield r

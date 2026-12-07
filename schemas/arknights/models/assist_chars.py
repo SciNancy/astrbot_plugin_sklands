@@ -1,12 +1,12 @@
+import logging
 from urllib.parse import quote
 
-import logging
 from pydantic import BaseModel
 
-logger = logging.getLogger(__name__)
-
+from ....config import CACHE_DIR, RES_DIR
 from .base import Equip
-from ....config import RES_DIR, CACHE_DIR
+
+logger = logging.getLogger(__name__)
 
 
 class AssistChar(BaseModel):
@@ -53,7 +53,13 @@ class AssistChar(BaseModel):
 
     @property
     def potential(self) -> str:
-        img_path = RES_DIR / "images" / "ark_card" / "potential" / f"potential_{self.potentialRank}.png"
+        img_path = (
+            RES_DIR
+            / "images"
+            / "ark_card"
+            / "potential"
+            / f"potential_{self.potentialRank}.png"
+        )
         return img_path.as_uri()
 
     @property
@@ -68,7 +74,9 @@ class AssistChar(BaseModel):
 
     @property
     def evolve(self) -> str:
-        img_path = RES_DIR / "images" / "ark_card" / "elite" / f"elite_{self.evolvePhase}.png"
+        img_path = (
+            RES_DIR / "images" / "ark_card" / "elite" / f"elite_{self.evolvePhase}.png"
+        )
         return img_path.as_uri()
 
 

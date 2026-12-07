@@ -5,20 +5,18 @@
 """
 
 import logging
-from itertools import combinations
 from dataclasses import dataclass
+from itertools import combinations
 
 from .recruit_data import (
-    load_operators,
+    PRIORITY_TAGS,
+    ROBOT_TAG,
+    SENIOR_OPERATOR_TAG,
+    TOP_OPERATOR_TAG,
+    RecruitOperator,
+    build_operator_by_tag,
     load_all_tags,
     load_profession_tags,
-    build_operator_by_tag,
-    RecruitOperator,
-    TOP_OPERATOR_TAG,
-    SENIOR_OPERATOR_TAG,
-    ROBOT_TAG,
-    PRIORITY_TAGS,
-    RECRUIT_TAG_COUNT,
 )
 
 logger = logging.getLogger("astrbot")
@@ -28,11 +26,11 @@ logger = logging.getLogger("astrbot")
 class RecruitCombo:
     """单个标签组合的推荐结果"""
 
-    tags: tuple[str, ...]           # 标签组合（如 ("狙击", "输出")）
+    tags: tuple[str, ...]  # 标签组合（如 ("狙击", "输出")）
     operators: list[RecruitOperator]  # 满足该组合的所有干员（按星级降序）
-    guaranteed_rarity: int          # 保底星级（该组合中最低星级的干员）
-    priority_tags: list[str]        # 组合中包含的特殊标签
-    has_top_operator: bool          # 是否包含"高级资深干员"
+    guaranteed_rarity: int  # 保底星级（该组合中最低星级的干员）
+    priority_tags: list[str]  # 组合中包含的特殊标签
+    has_top_operator: bool  # 是否包含"高级资深干员"
 
     def __repr__(self) -> str:
         tag_str = " + ".join(self.tags)
@@ -190,13 +188,15 @@ def calculate_combinations(tags: list[str]) -> list[RecruitCombo]:
             if guaranteed_rarity < 3 and not priority_in_combo:
                 continue
 
-            final_combos.append(RecruitCombo(
-                tags=combo,
-                operators=ops,
-                guaranteed_rarity=guaranteed_rarity,
-                priority_tags=priority_in_combo,
-                has_top_operator=has_top,
-            ))
+            final_combos.append(
+                RecruitCombo(
+                    tags=combo,
+                    operators=ops,
+                    guaranteed_rarity=guaranteed_rarity,
+                    priority_tags=priority_in_combo,
+                    has_top_operator=has_top,
+                )
+            )
 
     # 排序：
     # 1. 特殊标签数量多优先
@@ -204,9 +204,9 @@ def calculate_combinations(tags: list[str]) -> list[RecruitCombo]:
     # 3. 标签数量少优先（2标签 > 3标签，更灵活）
     final_combos.sort(
         key=lambda c: (
-            len(c.priority_tags),          # 特殊标签数量（倒序）
-            c.guaranteed_rarity,           # 保底星级（倒序）
-            -len(c.tags),                  # 标签数量（倒序，少的在前）
+            len(c.priority_tags),  # 特殊标签数量（倒序）
+            c.guaranteed_rarity,  # 保底星级（倒序）
+            -len(c.tags),  # 标签数量（倒序，少的在前）
         ),
         reverse=True,
     )
@@ -316,4 +316,3 @@ def format_recommendation(combos: list[RecruitCombo], raw_tags: list[str]) -> st
         lines.append("💡 选中「资深干员」+ 任意其他标签，拉满9小时必出5星")
 
     return "\n".join(lines)
-

@@ -29,10 +29,10 @@ class OperatorData(TypedDict):
     id: str
     name_cn: str
     name_en: str
-    type: str          # 职业（中文，如"近卫"）
-    level: int         # 星级 1~6
-    tags: list[str]    # 标签列表（中文）
-    hidden: bool       # 国服是否隐藏（True 表示不可公招）
+    type: str  # 职业（中文，如"近卫"）
+    level: int  # 星级 1~6
+    tags: list[str]  # 标签列表（中文）
+    hidden: bool  # 国服是否隐藏（True 表示不可公招）
 
 
 class TagData(TypedDict):
@@ -42,7 +42,7 @@ class TagData(TypedDict):
     tag_en: str
     tag_jp: str
     tag_kr: str
-    type: str          # qualifications / position / affix
+    type: str  # qualifications / position / affix
 
 
 class TypeData(TypedDict):
@@ -59,9 +59,9 @@ class RecruitOperator:
         self.id = raw.get("id", "")
         self.name_cn = raw.get("name_cn", "未知")
         self.name_en = raw.get("name_en", "Unknown")
-        self.profession = raw.get("type", "")          # 职业，如"近卫"
-        self.rarity = raw.get("level", 1)              # 星级 1~6
-        self.tags = list(raw.get("tags", []))          # 标签列表
+        self.profession = raw.get("type", "")  # 职业，如"近卫"
+        self.rarity = raw.get("level", 1)  # 星级 1~6
+        self.tags = list(raw.get("tags", []))  # 标签列表
 
     def __repr__(self) -> str:
         return f"RecruitOperator({self.name_cn}, ★{self.rarity}, {self.profession})"
@@ -87,7 +87,7 @@ def _load_json(filename: str) -> list:
     """加载 JSON 数据文件，失败时返回空列表并记录错误"""
     path = DATA_DIR / filename
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
             if isinstance(data, list):
                 return data
@@ -235,9 +235,9 @@ def build_operator_by_tag() -> dict[str, list[RecruitOperator]]:
 
 
 # 常量定义
-TOP_OPERATOR_TAG = "高级资深干员"          # 6星保底标签
-SENIOR_OPERATOR_TAG = "资深干员"           # 5星保底标签
-ROBOT_TAG = "支援机械"                     # 1星特殊标签
+TOP_OPERATOR_TAG = "高级资深干员"  # 6星保底标签
+SENIOR_OPERATOR_TAG = "资深干员"  # 5星保底标签
+ROBOT_TAG = "支援机械"  # 1星特殊标签
 PRIORITY_TAGS = [ROBOT_TAG, SENIOR_OPERATOR_TAG, TOP_OPERATOR_TAG]
 
 # 公招界面固定显示 5 个标签

@@ -1,7 +1,7 @@
 import httpx
 
-from ..schemas import CRED
 from ..exception import RequestException
+from ..schemas import CRED
 
 skland_app_code = "4ca99fa6b56cc2ba"
 web_app_code = "be36d44aa36bfb5b"
@@ -9,7 +9,9 @@ web_app_code = "be36d44aa36bfb5b"
 
 class SklandLoginAPI:
     _headers = {
-        "User-Agent": ("Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; ) Okhttp/4.11.0"),
+        "User-Agent": (
+            "Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; ) Okhttp/4.11.0"
+        ),
         "Accept-Encoding": "gzip",
         "Connection": "close",
     }
@@ -35,8 +37,14 @@ class SklandLoginAPI:
             )
             if status := response.json().get("status"):
                 if status != 0:
-                    raise RequestException(f"使用token获得认证代码失败：{response.json().get('msg')}")
-            return response.json()["data"]["code"] if grant_type == 0 else response.json()["data"]["token"]
+                    raise RequestException(
+                        f"使用token获得认证代码失败：{response.json().get('msg')}"
+                    )
+            return (
+                response.json()["data"]["code"]
+                if grant_type == 0
+                else response.json()["data"]["token"]
+            )
 
     @classmethod
     async def get_cred(cls, grant_code: str) -> CRED:
@@ -48,7 +56,9 @@ class SklandLoginAPI:
             )
             if status := response.json().get("status"):
                 if status != 0:
-                    raise RequestException(f"获得cred失败：{response.json().get('messgae')}")
+                    raise RequestException(
+                        f"获得cred失败：{response.json().get('messgae')}"
+                    )
             return CRED(**response.json().get("data"))
 
     @classmethod
@@ -63,9 +73,11 @@ class SklandLoginAPI:
                 response.raise_for_status()
                 resp_json = response.json()
                 if status := resp_json.get("status"):
-                    msg = resp_json.get('message') or '无详细错误信息'
+                    msg = resp_json.get("message") or "无详细错误信息"
                     if status != 0:
-                        raise RequestException(f"刷新token失败 [status={status}]：{msg}")
+                        raise RequestException(
+                            f"刷新token失败 [status={status}]：{msg}"
+                        )
                 token = resp_json.get("data", {}).get("token")
                 return token
             except httpx.HTTPError as e:
@@ -81,7 +93,9 @@ class SklandLoginAPI:
             )
             if status := response.json().get("status"):
                 if status != 0:
-                    raise RequestException(f"获取登录二维码失败：{response.json().get('msg')}")
+                    raise RequestException(
+                        f"获取登录二维码失败：{response.json().get('msg')}"
+                    )
             return response.json()["data"]["scanId"]
 
     @classmethod
@@ -94,49 +108,24 @@ class SklandLoginAPI:
             )
             if status := response.json().get("status"):
                 if status != 0:
-                    raise RequestException(f"获取二维码 scanCode 失败：{response.json().get('msg')}")
+                    raise RequestException(
+                        f"获取二维码 scanCode 失败：{response.json().get('msg')}"
+                    )
             return response.json()["data"]["scanCode"]
 
     @classmethod
     async def get_token_by_scan_code(cls, scan_code: str) -> str:
         async with httpx.AsyncClient() as client:
-            get_token_by_scan_code_url = "https://as.hypergryph.com/user/auth/v1/token_by_scan_code"
+            get_token_by_scan_code_url = (
+                "https://as.hypergryph.com/user/auth/v1/token_by_scan_code"
+            )
             response = await client.post(
                 get_token_by_scan_code_url,
                 json={"scanCode": scan_code},
             )
             if status := response.json().get("status"):
                 if status != 0:
-                    raise RequestException(f"获取token失败：{response.json().get('msg')}")
+                    raise RequestException(
+                        f"获取token失败：{response.json().get('msg')}"
+                    )
             return response.json()["data"]["token"]
-
-    @classmethod
-    async def get_role_token_by_uid(cls, uid: str, grant_code: str) -> str:
-        """获取role_token"""
-        async with httpx.AsyncClient() as client:
-            get_role_token_url = "https://binding-api-account-prod.hypergryph.com/account/binding/v1/u8_token_by_uid"
-            response = await client.post(
-                get_role_token_url, json={"uid": uid, "token": grant_code}, headers={"content-type": "application/json"}
-            )
-            if status := response.json().get("status"):
-                if status != 0:
-                    raise RequestException(f"获取role token失败：{response.json().get('msg')}")
-            return response.json()["data"]["token"]
-
-    @classmethod
-    async def get_ak_cookie(cls, role_token: str) -> str:
-        """获取官网cookie"""
-        async with httpx.AsyncClient() as client:
-            get_cookie_url = "https://ak.hypergryph.com/user/api/role/login"
-            response = await client.post(
-                get_cookie_url,
-                headers={"content-type": "application/json", "accept": "application/json"},
-                json={"token": role_token},
-            )
-            if status := response.json().get("status"):
-                if status != 0:
-                    raise RequestException(f"获取cookie失败：{response.json().get('msg')}")
-            if not (cookie := response.cookies.get("ak-user-center")):
-                raise RequestException("获取cookie失败：未能获取到 ak-user-center cookie")
-            else:
-                return cookie

@@ -1,43 +1,35 @@
+import hashlib
 import hmac
 import json
-import hashlib
-import contextlib
-from typing import Literal
-from datetime import datetime
-from urllib.parse import urlparse
-
 import logging
+from datetime import datetime
+from typing import Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import TypeAdapter
 
 from ..db import Character
-
-logger = logging.getLogger(__name__)
-
 from ..exception import LoginException, RequestException, UnauthorizedException
 from ..schemas import (
     CRED,
     ArkCard,
-    GachaCate,
-    RogueData,
+    ArkSignResponse,
     BindingApp,
     EndfieldCard,
-    GachaResponse,
-    ArkSignResponse,
-    EndfieldPoolType,
-    EfCharGachaResponse,
     EndfieldSignResponse,
-    EfWeaponGachaResponse,
-    EfGachaContentResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 base_url = "https://zonai.skland.com/api/v1"
 
 
 class SklandAPI:
     _headers = {
-        "User-Agent": ("Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; ) Okhttp/4.11.0"),
+        "User-Agent": (
+            "Skland/1.32.1 (com.hypergryph.skland; build:103201004; Android 33; ) Okhttp/4.11.0"
+        ),
         "Accept-Encoding": "gzip",
         "Connection": "close",
     }
@@ -47,18 +39,18 @@ class SklandAPI:
     @staticmethod
     def _check_response(resp_json: dict, action: str):
         """统一检查 API 响应状态码，抛出带详细信息的异常
-        
+
         Args:
             resp_json: API 返回的 JSON 数据
             action: 当前操作描述（用于错误消息）
-        
+
         Raises:
             UnauthorizedException: code=10000 (cred_token 失效)
             LoginException: code=10002 (access_token 失效)
             RequestException: 其他非 0 code
         """
         if status := resp_json.get("code"):
-            msg = resp_json.get('message') or '无详细错误信息'
+            msg = resp_json.get("message") or "无详细错误信息"
             detail = f"{action} [code={status}]：{msg}"
             if status == 10000:
                 raise UnauthorizedException(detail)
@@ -79,7 +71,9 @@ class SklandAPI:
                 )
                 resp_json = response.json()
                 cls._check_response(resp_json, "获取绑定角色失败")
-                return TypeAdapter(list[BindingApp]).validate_python(resp_json["data"]["list"])
+                return TypeAdapter(list[BindingApp]).validate_python(
+                    resp_json["data"]["list"]
+                )
             except httpx.HTTPError as e:
                 raise RequestException(f"获取绑定角色失败: {e}")
 
@@ -118,15 +112,21 @@ class SklandAPI:
             separators=(",", ":"),
         )
         secret = f"{parsed_url.path}{query_params}{timestamp}{header_ca_str}"
-        hex_secret = hmac.new(cred.token.encode("utf-8"), secret.encode("utf-8"), hashlib.sha256).hexdigest()
+        hex_secret = hmac.new(
+            cred.token.encode("utf-8"), secret.encode("utf-8"), hashlib.sha256
+        ).hexdigest()
         signature = hashlib.md5(hex_secret.encode("utf-8")).hexdigest()
         return {"cred": cred.cred, **cls._headers, "sign": signature, **header_ca}
 
     @classmethod
-    async def ark_sign(cls, cred: CRED, uid: str, channel_master_id: str) -> ArkSignResponse:
+    async def ark_sign(
+        cls, cred: CRED, uid: str, channel_master_id: str
+    ) -> ArkSignResponse:
         """进行明日方舟签到"""
         body = {"uid": uid, "gameId": channel_master_id}
-        json_body = json.dumps(body, ensure_ascii=False, separators=(", ", ": "), allow_nan=False)
+        json_body = json.dumps(
+            body, ensure_ascii=False, separators=(", ", ": "), allow_nan=False
+        )
         sign_url = f"{base_url}/game/attendance"
         headers = await cls.get_sign_header(
             cred,
@@ -172,7 +172,9 @@ class SklandAPI:
             try:
                 response = await client.get(
                     game_info_url,
-                    headers=await cls.get_sign_header(cred, game_info_url, method="get"),
+                    headers=await cls.get_sign_header(
+                        cred, game_info_url, method="get"
+                    ),
                 )
                 resp_json = response.json()
                 cls._check_response(resp_json, "获取账号 game_info 失败")
@@ -181,141 +183,9 @@ class SklandAPI:
                 raise RequestException(f"获取账号 game_info 失败: {e}") from e
 
     @classmethod
-    async def get_rogue(cls, cred: CRED, uid: str, topic_id: str) -> RogueData:
-        """获取肉鸽数据"""
-        rogue_url = f"{base_url}/game/arknights/rogue?uid={uid}&targetUserId={cred.userId}&topicId={topic_id}"
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(
-                    rogue_url,
-                    headers=await cls.get_sign_header(cred, rogue_url, method="get"),
-                )
-                resp_json = response.json()
-                cls._check_response(resp_json, "获取肉鸽数据失败")
-                return RogueData(**resp_json["data"])
-            except httpx.HTTPError as e:
-                raise RequestException(f"获取肉鸽数据失败: {e}") from e
-
-    @classmethod
-    async def get_gacha_categories(cls, uid: str, role_token: str, token: str, ak_cookie: str) -> list[GachaCate]:
-        """获取卡池类别"""
-        gacha_categories_url = f"https://ak.hypergryph.com/user/api/inquiry/gacha/cate?uid={uid}"
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(
-                    gacha_categories_url,
-                    headers={"X-Account-Token": token, "X-Role-Token": role_token},
-                    cookies={"ak-user-center": ak_cookie},
-                )
-                resp_json = response.json()
-                cls._check_response(resp_json, "获取抽卡类别失败")
-                return [GachaCate(**item) for item in resp_json.get("data", [])]
-            except httpx.HTTPError as e:
-                raise RequestException(f"获取抽卡类别失败: {e}") from e
-
-    @classmethod
-    async def get_gacha_history(
-        cls,
-        uid: str,
-        role_token: str,
-        token: str,
-        ak_cookie: str,
-        category: str,
-        size: int = 100,
-        gachaTs: str | None = None,
-        pos: int | None = None,
-        client: httpx.AsyncClient | None = None,
-    ) -> GachaResponse:
-        """获取明日方舟抽卡记录"""
-        gacha_history_url = "https://ak.hypergryph.com/user/api/inquiry/gacha/history"
-        query_params = {
-            "uid": uid,
-            "category": category,
-            "size": size,
-        }
-        if gachaTs is not None and pos is not None:
-            query_params["gachaTs"] = gachaTs
-            query_params["pos"] = pos
-        async with httpx.AsyncClient() if client is None else contextlib.nullcontext(client) as client:
-            try:
-                response = await client.get(
-                    gacha_history_url,
-                    headers={"X-Account-Token": token, "X-Role-Token": role_token},
-                    cookies={"ak-user-center": ak_cookie},
-                    params=query_params,
-                )
-                resp_json = response.json()
-                cls._check_response(resp_json, "获取抽卡记录失败")
-                return GachaResponse(**resp_json["data"])
-            except httpx.HTTPError as e:
-                raise RequestException(f"获取抽卡记录失败: {e}") from e
-
-    @classmethod
-    async def get_ef_gacha_history(
-        cls,
-        pool_type: EndfieldPoolType,
-        server_id: str,
-        role_token: str,
-        seq_id: str | None = None,
-        client: httpx.AsyncClient | None = None,
-    ) -> EfCharGachaResponse | EfWeaponGachaResponse:
-        """获取终末地抽卡记录"""
-        is_weapon = pool_type == EndfieldPoolType.WEAPON
-        pool_url = "weapon" if is_weapon else "char"
-        ef_gacha_url = f"https://ef-webview.hypergryph.com/api/record/{pool_url}"
-        query_params: dict = {
-            "token": role_token,
-            "server_id": server_id,
-            "lang": "zh-cn",
-        }
-        if not is_weapon:
-            query_params["pool_type"] = pool_type.value
-        if seq_id is not None:
-            query_params["seq_id"] = seq_id
-        async with httpx.AsyncClient() if client is None else contextlib.nullcontext(client) as client:
-            try:
-                response = await client.get(
-                    ef_gacha_url,
-                    params=query_params,
-                )
-                resp_json = response.json()
-                cls._check_response(resp_json, "获取终末地抽卡记录失败")
-                data = resp_json["data"]
-                if is_weapon:
-                    return EfWeaponGachaResponse(**data)
-                return EfCharGachaResponse(**data)
-            except httpx.HTTPError as e:
-                raise RequestException(f"获取终末地抽卡记录失败: {e}") from e
-
-    @classmethod
-    async def get_ef_gacha_content(
-        cls,
-        pool_id: str,
-        server_id: str,
-    ) -> EfGachaContentResponse:
-        """获取终末地卡池内容（UP角色信息）
-
-        Args:
-            pool_id: 卡池ID（如 special_xxx）。
-            server_id: 服务器ID。
-        """
-        content_url = "https://ef-webview.hypergryph.com/api/content"
-        query_params = {
-            "pool_id": pool_id,
-            "server_id": server_id,
-            "lang": "zh-cn",
-        }
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.get(content_url, params=query_params)
-                resp_json = response.json()
-                cls._check_response(resp_json, "获取终末地卡池内容失败")
-                return EfGachaContentResponse(**resp_json["data"])
-            except httpx.HTTPError as e:
-                raise RequestException(f"获取终末地卡池内容失败: {e}") from e
-
-    @classmethod
-    async def endfield_sign(cls, cred: CRED, role_id: str, server_id: str) -> EndfieldSignResponse:
+    async def endfield_sign(
+        cls, cred: CRED, role_id: str, server_id: str
+    ) -> EndfieldSignResponse:
         """进行明日方舟：终末地签到"""
         sign_url = "https://zonai.skland.com/web/v1/game/endfield/attendance"
         headers = await cls.get_sign_header(

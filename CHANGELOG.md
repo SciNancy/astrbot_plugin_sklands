@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-09-19
+
+### 重构与功能调整
+
+- **统一消息前缀**：所有回复前缀由 `[Sklands]\n` 改为 Markdown 标题 `## Sklands\n`，游戏分块统一使用 `### Arknights` / `### EndField`
+- **移除功能**：
+  - 删除森空岛 COS 图片功能（`/sk cos`、`skland_cos.py`）
+  - 删除明日方舟肉鸽战绩功能（`/sk rogue`、`/sk rginfo`、相关模板与 schema）
+  - 删除全部抽卡功能（`/sk gacha`、`/sk efgacha`、`/sk gacha import` 黑盒导入），以及相关 API、schema、渲染模板、卡池数据下载与 `data_source.py` / `download.py`
+  - 删除协议端相关的二维码自动撤回逻辑（官方 Bot 不支持 `delete_msg`）
+- **代码重构**：
+  - 业务逻辑拆分到 `services/`（`accounts` / `boards` / `cards` / `recruit` / `stamina` / `messages`），`main.py` 仅保留指令注册与轻量编排
+  - `filters.py` 去除重复定义并精简为卡片模板实际使用的过滤器
+  - 移除 `rich` 依赖与 GitHub 下载相关配置（`_conf_schema.json`）
+  - 全量通过 `ruff check` 与 `ruff format`
+  - 移除失效的 `test_plugin.py`
+- **修复体力预警热重载不生效**：预警后台任务原先在 `on_astrbot_loaded` 启动（仅在 AstrBot 启动时触发），热重载既不会取消旧任务也不会启动新任务，导致一直发送旧格式。
+  改为 `on_plugin_loaded` 启动，并实现 `terminate()` 在卸载时取消任务；另加安全网清理热重载残留的旧任务。
+
+**修改文件**：`main.py`、`filters.py`、`render_adapter.py`、`api/`、`db.py`、`config.py`、`schemas/`、`resources/templates/`、`requirements.txt`、新增 `services/`，删除 `data_source.py`、`download.py`、`_conf_schema.json`、两个 gacha schema 目录、四个抽卡模板
+
 ## 2026-06-08
 
 ### 更新 14：修复公招功能死锁导致 AstrBot 卡死

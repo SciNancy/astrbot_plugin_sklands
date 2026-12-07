@@ -7,45 +7,31 @@ AstrBot 也可能提供 html_render（基于 Playwright）。
 """
 
 import base64
-import jinja2
 import mimetypes
 import re
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
+
+import jinja2
 
 # Pillow 用于截图后裁剪右侧空白
 from PIL import Image
 
-from .schemas import (
-    ArkCard,
-    EndfieldCard,
-    RogueData,
-    Clue,
-    GroupedGachaRecord,
-    EfGroupedGachaRecord,
-    Status,
-    PlayerBase,
-)
 from .config import RES_DIR, TEMPLATES_DIR
 from .filters import (
-    format_timestamp,
-    time_to_next_4am,
-    time_to_next_monday_4am,
-    format_stamina_time,
     format_date_ymd,
+    format_money_wan,
+    format_stamina_time,
+    format_timestamp,
     get_domain_info,
-    get_rarity_color,
     get_equip_rarity_color,
     get_profession_icon,
     get_property_icon,
-    format_money_wan,
-    format_timestamp_str,
-    format_timestamp_md,
-    charId_to_avatarUrl,
-    charId_to_portraitUrl,
-    ef_charId_to_avatarUrl,
-    loads_json,
+    get_rarity_color,
+    time_to_next_4am,
+    time_to_next_monday_4am,
 )
+from .schemas import ArkCard, Clue, EndfieldCard
 
 # 创建带自定义过滤器的 Jinja2 环境（与原插件保持一致）
 _jinja_env = jinja2.Environment(
@@ -66,13 +52,6 @@ _jinja_env.filters["get_equip_rarity_color"] = get_equip_rarity_color
 _jinja_env.filters["get_profession_icon"] = get_profession_icon
 _jinja_env.filters["get_property_icon"] = get_property_icon
 _jinja_env.filters["format_money_wan"] = format_money_wan
-# 肉鸽/抽卡过滤器
-_jinja_env.filters["format_timestamp_str"] = format_timestamp_str
-_jinja_env.filters["format_timestamp_md"] = format_timestamp_md
-_jinja_env.filters["charId_to_avatarUrl"] = charId_to_avatarUrl
-_jinja_env.filters["charId_to_portraitUrl"] = charId_to_portraitUrl
-_jinja_env.filters["ef_charId_to_avatarUrl"] = ef_charId_to_avatarUrl
-_jinja_env.filters["loads_json"] = loads_json
 
 
 def _make_width_clamp_style(width: int = 706) -> str:
@@ -139,7 +118,9 @@ def _inline_resources(html_content: str, base_dir: Path) -> str:
     return html_content
 
 
-def _crop_image(image_path: str, html_content: str, width: int, device_scale_factor: float) -> str:
+def _crop_image(
+    image_path: str, html_content: str, width: int, device_scale_factor: float
+) -> str:
     """使用 Pillow 裁剪图片右侧空白。
 
     外部渲染服务可能使用固定 viewport 宽度，导致图片宽度大于实际内容宽度。
@@ -159,7 +140,7 @@ def _crop_image(image_path: str, html_content: str, width: int, device_scale_fac
             W_act, H_act = img.size
 
             # 1. 从 HTML 中提取固定 CSS 高度，用于精确推断实际 dsf
-            h_match = re.search(r'h-\[(\d+(?:\.\d+)?)px\]', html_content)
+            h_match = re.search(r"h-\[(\d+(?:\.\d+)?)px\]", html_content)
             css_height = float(h_match.group(1)) if h_match else 0
 
             if css_height > 0:
@@ -218,7 +199,9 @@ async def _html_to_pic(
 
     output_path = Path(__file__).parent / "data" / "cache"
     output_path.mkdir(parents=True, exist_ok=True)
-    file_name = output_path / f"skland_card_{datetime.now().strftime('%Y%m%d%H%M%S')}.png"
+    file_name = (
+        output_path / f"skland_card_{datetime.now().strftime('%Y%m%d%H%M%S')}.png"
+    )
 
     async with async_playwright() as p:
         browser = await p.chromium.launch()
@@ -244,10 +227,12 @@ async def _html_to_pic(
             };
         }""")
         # 设置 viewport 匹配内容尺寸，确保截图完整
-        await page.set_viewport_size({
-            "width": max(dimensions["width"], width),
-            "height": max(dimensions["height"], 1)
-        })
+        await page.set_viewport_size(
+            {
+                "width": max(dimensions["width"], width),
+                "height": max(dimensions["height"], 1),
+            }
+        )
         await page.screenshot(
             path=str(file_name),
             full_page=True,
@@ -299,10 +284,12 @@ async def _try_star_html_render(
                 local_path = url[7:]
             elif url.startswith("http"):
                 # URL 形式，下载到本地缓存
-                logger.info(f"[Skland] html_render 返回 URL，正在下载图片...")
+                logger.info("[Skland] html_render 返回 URL，正在下载图片...")
                 import httpx
 
-                async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
+                async with httpx.AsyncClient(
+                    follow_redirects=True, timeout=30
+                ) as client:
                     resp = await client.get(url)
                     resp.raise_for_status()
                     output_path = Path(__file__).parent / "data" / "cache"
@@ -400,7 +387,9 @@ async def render_ef_card(
         filtered_chars = card_data.chars
     else:
         char_map = {char.charData.id: char for char in card_data.chars}
-        filtered_chars = [char_map[cid] for cid in card_data.config.charIds if cid in char_map]
+        filtered_chars = [
+            char_map[cid] for cid in card_data.config.charIds if cid in char_map
+        ]
 
     control_center_level = 0
     for room in card_data.spaceShip.rooms:
@@ -419,15 +408,27 @@ async def render_ef_card(
         for collection in domain.collections
     )
 
-    current_ts = float(card_data.currentTs) if card_data.currentTs else datetime.now().timestamp()
+    current_ts = (
+        float(card_data.currentTs)
+        if card_data.currentTs
+        else datetime.now().timestamp()
+    )
     max_ts = float(card_data.dungeon.maxTs) if card_data.dungeon.maxTs else current_ts
     stamina_remaining_seconds = max(0, max_ts - current_ts)
 
-    cur_stamina = int(card_data.dungeon.curStamina) if card_data.dungeon.curStamina else 0
-    max_stamina = int(card_data.dungeon.maxStamina) if card_data.dungeon.maxStamina else 1
-    stamina_percent = min(100, (cur_stamina / max_stamina) * 100) if max_stamina > 0 else 0
+    cur_stamina = (
+        int(card_data.dungeon.curStamina) if card_data.dungeon.curStamina else 0
+    )
+    max_stamina = (
+        int(card_data.dungeon.maxStamina) if card_data.dungeon.maxStamina else 1
+    )
+    stamina_percent = (
+        min(100, (cur_stamina / max_stamina) * 100) if max_stamina > 0 else 0
+    )
 
-    simple_bg = str(RES_DIR / "images" / "background" / "endfield" / "simple" / "simple_bg.png")
+    simple_bg = str(
+        RES_DIR / "images" / "background" / "endfield" / "simple" / "simple_bg.png"
+    )
     simple_bg_top = str(
         RES_DIR / "images" / "background" / "endfield" / "simple" / "simple_bg_top.png"
     )
@@ -472,84 +473,6 @@ async def render_ef_card(
     )
 
 
-# ==================== 肉鸽战绩 ====================
-
-
-async def render_rogue_card(star, card_data: RogueData, bg_path: str) -> str:
-    """渲染明日方舟肉鸽战绩卡片为图片路径"""
-    template = _jinja_env.get_template("rogue.html.jinja2")
-
-    rendered_html = await template.render_async(
-        background_image=bg_path,
-        topic_img=card_data.topic_img,
-        topic=card_data.topic,
-        now_ts=datetime.now().timestamp(),
-        career=card_data.career,
-        game_user_info=card_data.gameUserInfo,
-        history=card_data.history,
-    )
-
-    width_clamp = _make_width_clamp_style(2200)
-    if "</head>" in rendered_html:
-        rendered_html = rendered_html.replace("</head>", width_clamp + "</head>")
-    else:
-        rendered_html = width_clamp + rendered_html
-
-    return await _try_star_html_render(
-        star,
-        rendered_html,
-        width=2200,
-        height=1,
-        full_page=True,
-        device_scale_factor=1.5,
-        base_url=f"file://{TEMPLATES_DIR}",
-    )
-
-
-async def render_rogue_info(
-    star, card_data: RogueData, bg_path: str, record_id: int, is_favored: bool
-) -> str:
-    """渲染明日方舟肉鸽战绩详情为图片路径"""
-    template = _jinja_env.get_template("rogue_info.html.jinja2")
-
-    # 获取指定记录
-    if is_favored and record_id - 1 < len(card_data.history.favourRecords):
-        record = card_data.history.favourRecords[record_id - 1]
-    elif record_id - 1 < len(card_data.history.records):
-        record = card_data.history.records[record_id - 1]
-    else:
-        record = None
-
-    rendered_html = await template.render_async(
-        id=record_id,
-        record=record,
-        is_favored=is_favored,
-        background_image=bg_path,
-        topic_img=card_data.topic_img,
-        topic=card_data.topic,
-        now_ts=datetime.now().timestamp(),
-        career=card_data.career,
-        game_user_info=card_data.gameUserInfo,
-        history=card_data.history,
-    )
-
-    width_clamp = _make_width_clamp_style(1100)
-    if "</head>" in rendered_html:
-        rendered_html = rendered_html.replace("</head>", width_clamp + "</head>")
-    else:
-        rendered_html = width_clamp + rendered_html
-
-    return await _try_star_html_render(
-        star,
-        rendered_html,
-        width=1100,
-        height=1,
-        full_page=True,
-        device_scale_factor=1.5,
-        base_url=f"file://{TEMPLATES_DIR}",
-    )
-
-
 # ==================== 线索看板 ====================
 
 
@@ -569,81 +492,6 @@ async def render_clue_board(star, clue_data: Clue) -> str:
         star,
         rendered_html,
         width=1100,
-        height=1,
-        full_page=True,
-        device_scale_factor=1.5,
-        base_url=f"file://{TEMPLATES_DIR}",
-    )
-
-
-# ==================== 抽卡记录 ====================
-
-
-async def render_gacha_history(
-    star,
-    record: GroupedGachaRecord,
-    char,
-    status: Status,
-    begin: int | None = None,
-    limit: int | None = None,
-) -> str:
-    """渲染明日方舟抽卡记录为图片路径"""
-    template = _jinja_env.get_template("gacha.html.jinja2")
-
-    rendered_html = await template.render_async(
-        record=record,
-        character=char,
-        status=status,
-        start_index=begin,
-        end_index=limit,
-    )
-
-    width_clamp = _make_width_clamp_style(720)
-    if "</head>" in rendered_html:
-        rendered_html = rendered_html.replace("</head>", width_clamp + "</head>")
-    else:
-        rendered_html = width_clamp + rendered_html
-
-    return await _try_star_html_render(
-        star,
-        rendered_html,
-        width=720,
-        height=1,
-        full_page=True,
-        device_scale_factor=1.5,
-        base_url=f"file://{TEMPLATES_DIR}",
-    )
-
-
-async def render_ef_gacha_history(
-    star,
-    record: EfGroupedGachaRecord,
-    player: PlayerBase,
-    char,
-    begin: int | None = None,
-    limit: int | None = None,
-) -> str:
-    """渲染终末地抽卡记录为图片路径"""
-    template = _jinja_env.get_template("ef_gacha.html.jinja2")
-
-    rendered_html = await template.render_async(
-        avatar_url=player.avatarUrl,
-        record=record,
-        character=char,
-        start_index=begin,
-        end_index=limit,
-    )
-
-    width_clamp = _make_width_clamp_style(800)
-    if "</head>" in rendered_html:
-        rendered_html = rendered_html.replace("</head>", width_clamp + "</head>")
-    else:
-        rendered_html = width_clamp + rendered_html
-
-    return await _try_star_html_render(
-        star,
-        rendered_html,
-        width=800,
         height=1,
         full_page=True,
         device_scale_factor=1.5,

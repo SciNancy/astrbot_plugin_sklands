@@ -13,11 +13,34 @@ logger = logging.getLogger("astrbot")
 
 # 公招标签完整列表（用于提示模型，提高识别准确度）
 _ALL_RECRUIT_TAGS = [
-    "新手", "资深干员", "高级资深干员",
-    "远程位", "近战位",
-    "先锋", "近卫", "狙击", "重装", "医疗", "辅助", "术师", "特种",
-    "治疗", "输出", "支援", "群攻", "减速", "生存", "防护",
-    "削弱", "位移", "控场", "爆发", "召唤", "快速复活", "费用回复", "支援机械",
+    "新手",
+    "资深干员",
+    "高级资深干员",
+    "远程位",
+    "近战位",
+    "先锋",
+    "近卫",
+    "狙击",
+    "重装",
+    "医疗",
+    "辅助",
+    "术师",
+    "特种",
+    "治疗",
+    "输出",
+    "支援",
+    "群攻",
+    "减速",
+    "生存",
+    "防护",
+    "削弱",
+    "位移",
+    "控场",
+    "爆发",
+    "召唤",
+    "快速复活",
+    "费用回复",
+    "支援机械",
 ]
 
 _RECRUIT_VISION_PROMPT = f"""你是一个明日方舟公招标签识别助手。
@@ -69,7 +92,9 @@ async def recognize_tags_from_image(
         prov = context.get_using_provider()
         if not prov:
             raise RuntimeError("未配置可用的 LLM Provider，无法识别图片")
-        provider_id = prov.meta().id if hasattr(prov, "meta") else getattr(prov, "id", None)
+        provider_id = (
+            prov.meta().id if hasattr(prov, "meta") else getattr(prov, "id", None)
+        )
         if not provider_id:
             raise RuntimeError("无法获取 Provider ID")
 

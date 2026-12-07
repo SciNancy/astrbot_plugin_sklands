@@ -1,15 +1,12 @@
-import json
-from urllib.parse import quote
+"""Jinja2 模板过滤器与格式化工具"""
+
 from datetime import datetime, timedelta
 
-import logging
-
-from .config import CACHE_DIR
-
-logger = logging.getLogger(__name__)
+# ==================== 时间格式化 ====================
 
 
 def format_timestamp(timestamp: float) -> str:
+    """将秒数格式化为「X天X小时X分钟」"""
     delta = timedelta(seconds=timestamp)
     days = delta.days
     hours, remainder = divmod(delta.seconds, 3600)
@@ -17,10 +14,9 @@ def format_timestamp(timestamp: float) -> str:
 
     if days > 0:
         return f"{days}天{hours}小时{minutes}分钟"
-    elif hours > 0:
+    if hours > 0:
         return f"{hours}小时{minutes}分钟"
-    else:
-        return f"{minutes}分钟"
+    return f"{minutes}分钟"
 
 
 def time_to_next_monday_4am(now_ts: float) -> str:
@@ -41,61 +37,8 @@ def time_to_next_4am(now_ts: float) -> str:
     return format_timestamp((next_4am - now).total_seconds())
 
 
-def format_timestamp_str(stamp_str: str) -> str:
-    return datetime.fromtimestamp(float(stamp_str)).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def format_timestamp_md(ms: int) -> str:
-    if ms > 1e10:
-        return datetime.fromtimestamp(ms / 1000).strftime("%m-%d")
-    else:
-        return datetime.fromtimestamp(ms).strftime("%m-%d")
-
-
-def charId_to_avatarUrl(charId: str) -> str:
-    avatar_id = next(
-        (charId.replace(symbol, "_", 1) for symbol in ["@", "#"] if symbol in charId),
-        charId,
-    )
-    img_path = CACHE_DIR / "avatar" / f"{avatar_id}.png"
-    if not img_path.exists():
-        img_url = f"https://web.hycdn.cn/arknights/game/assets/char/avatar/{charId}.png"
-        logger.debug(f"Avatar not found locally, using URL: {img_url}")
-        return img_url
-    return img_path.as_uri()
-
-
-def charId_to_portraitUrl(charId: str) -> str:
-    portrait_id = next(
-        (charId.replace(symbol, "_", 1) for symbol in ["@", "#"] if symbol in charId),
-        charId,
-    )
-    img_path = CACHE_DIR / "portrait" / f"{portrait_id}.png"
-    if not img_path.exists():
-        encoded_id = quote(charId, safe="")
-        img_url = f"https://web.hycdn.cn/arknights/game/assets/char/portrait/{encoded_id}.png"
-        logger.debug(f"Portrait not found locally, using URL: {img_url}")
-        return img_url
-    return img_path.as_uri()
-
-
-def loads_json(json_str: str) -> dict:
-    return json.loads(json_str)
-
-
-def ef_charId_to_avatarUrl(item_id: str) -> str:
-    """终末地角色/武器头像URL拼接
-
-    角色ID以 chr_ 开头，使用 charremoteicon 路径；
-    武器ID以 wpn_ 开头，使用 itemiconbig 路径。
-    """
-    if item_id.startswith("wpn_"):
-        return f"https://lulush.microgg.cn/BeyondUID/resource/itemiconbig/{item_id}.png"
-    return f"https://lulush.microgg.cn/BeyondUID/resource/charremoteicon/icon_{item_id}.png"
-
-
 def format_stamina_time(remaining_seconds: float) -> str:
-    """将剩余秒数格式化为 XXh XXmin 格式"""
+    """将剩余秒数格式化为 XXh XXmin"""
     if remaining_seconds <= 0:
         return "已满"
     hours = int(remaining_seconds // 3600)
@@ -106,12 +49,13 @@ def format_stamina_time(remaining_seconds: float) -> str:
 
 
 def format_date_ymd(timestamp: str | float) -> str:
-    """将时间戳格式化为 YYYY-MM-DD 格式（苏醒日）"""
+    """时间戳 → YYYY-MM-DD（苏醒日）"""
     ts = float(timestamp) if isinstance(timestamp, str) else timestamp
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
 
 
-# 据点映射表：domainId -> {name, gradient}
+# ==================== 图标映射 ====================
+
 DOMAIN_MAP: dict[str, dict[str, str]] = {
     "domain_1": {"name": "四号谷地", "gradient": "green-linear"},
     "domain_2": {"name": "武陵", "gradient": "blue-linear"},
@@ -123,21 +67,18 @@ def get_domain_info(domain_id: str) -> dict[str, str]:
     return DOMAIN_MAP.get(domain_id, {"name": "未知据点", "gradient": "gray-linear"})
 
 
-# 稀有度到边框颜色映射
 RARITY_COLOR_MAP: dict[str, str] = {
-    "rarity_6": "#FF7101",  # 6星橙色
-    "rarity_5": "#FFCC00",  # 5星金色
-    "rarity_4": "#A85FD6",  # 4星紫色
-    "rarity_3": "#00B0FF",  # 3星蓝色
+    "rarity_6": "#FF7101",
+    "rarity_5": "#FFCC00",
+    "rarity_4": "#A85FD6",
+    "rarity_3": "#00B0FF",
 }
 
 
 def get_rarity_color(rarity_key: str) -> str:
-    """根据稀有度 key 获取边框颜色"""
     return RARITY_COLOR_MAP.get(rarity_key, "#FFFFFF")
 
 
-# 装备稀有度到边框颜色映射
 EQUIP_RARITY_COLOR_MAP: dict[str, str] = {
     "equip_rarity_6": "#FF7101",
     "equip_rarity_5": "#FFCC00",
@@ -147,11 +88,9 @@ EQUIP_RARITY_COLOR_MAP: dict[str, str] = {
 
 
 def get_equip_rarity_color(rarity_key: str) -> str:
-    """根据装备稀有度 key 获取边框颜色"""
     return EQUIP_RARITY_COLOR_MAP.get(rarity_key, "#FFFFFF")
 
 
-# 职业 key 到图片文件名映射
 PROFESSION_MAP: dict[str, str] = {
     "profession_assault": "assault",
     "profession_supporter": "supporter",
@@ -165,12 +104,9 @@ PROFESSION_MAP: dict[str, str] = {
 
 
 def get_profession_icon(profession_key: str) -> str:
-    """根据职业 key 获取图片文件名"""
-    name = PROFESSION_MAP.get(profession_key, "unknown")
-    return f"profession/{name}.png"
+    return f"profession/{PROFESSION_MAP.get(profession_key, 'unknown')}.png"
 
 
-# 属性 key 到图片文件名映射
 PROPERTY_MAP: dict[str, str] = {
     "char_property_fire": "fire",
     "char_property_cryst": "cryst",
@@ -181,81 +117,15 @@ PROPERTY_MAP: dict[str, str] = {
 
 
 def get_property_icon(property_key: str) -> str:
-    """根据属性 key 获取图片文件名"""
-    name = PROPERTY_MAP.get(property_key, "unknown")
-    return f"property/{name}.png"
+    return f"property/{PROPERTY_MAP.get(property_key, 'unknown')}.png"
 
 
 def format_money_wan(value: str | int | None) -> str:
-    """将字符串或数字形式的货币数值格式化为：
-    - >= 10000 时以万为单位显示整数部分（不保留小数），返回带单位的字符串
-    - < 10000 时直接显示原值
-    非法或空值返回空字符串
-    """
+    """货币数值 ≥10000 时以万为单位显示整数部分，否则原样返回"""
     if value is None:
         return ""
     try:
         iv = int(float(value))
-    except Exception:
+    except (TypeError, ValueError):
         return ""
-    if iv >= 10000:
-        return f"{iv // 10000}万"
-    return str(iv)
-
-
-def format_timestamp_str(stamp_str: str) -> str:
-    """将时间戳字符串格式化为 YYYY-MM-DD HH:MM:SS"""
-    return datetime.fromtimestamp(float(stamp_str)).strftime("%Y-%m-%d %H:%M:%S")
-
-
-def format_timestamp_md(ms: int) -> str:
-    """将毫秒或秒时间戳格式化为 MM-DD"""
-    if ms > 1e10:
-        return datetime.fromtimestamp(ms / 1000).strftime("%m-%d")
-    else:
-        return datetime.fromtimestamp(ms).strftime("%m-%d")
-
-
-def charId_to_avatarUrl(charId: str) -> str:
-    """根据角色 ID 获取头像 URL，优先使用本地缓存"""
-    avatar_id = next(
-        (charId.replace(symbol, "_", 1) for symbol in ["@", "#"] if symbol in charId),
-        charId,
-    )
-    img_path = CACHE_DIR / "avatar" / f"{avatar_id}.png"
-    if not img_path.exists():
-        img_url = f"https://web.hycdn.cn/arknights/game/assets/char/avatar/{charId}.png"
-        logger.debug(f"Avatar not found locally, using URL: {img_url}")
-        return img_url
-    return img_path.as_uri()
-
-
-def charId_to_portraitUrl(charId: str) -> str:
-    """根据角色 ID 获取立绘 URL，优先使用本地缓存"""
-    portrait_id = next(
-        (charId.replace(symbol, "_", 1) for symbol in ["@", "#"] if symbol in charId),
-        charId,
-    )
-    img_path = CACHE_DIR / "portrait" / f"{portrait_id}.png"
-    if not img_path.exists():
-        encoded_id = quote(charId, safe="")
-        img_url = f"https://web.hycdn.cn/arknights/game/assets/char/portrait/{encoded_id}.png"
-        logger.debug(f"Portrait not found locally, using URL: {img_url}")
-        return img_url
-    return img_path.as_uri()
-
-
-def ef_charId_to_avatarUrl(item_id: str) -> str:
-    """终末地角色/武器头像 URL 拼接
-
-    角色 ID 以 chr_ 开头，使用 charremoteicon 路径；
-    武器 ID 以 wpn_ 开头，使用 itemiconbig 路径。
-    """
-    if item_id.startswith("wpn_"):
-        return f"https://lulush.microgg.cn/BeyondUID/resource/itemiconbig/{item_id}.png"
-    return f"https://lulush.microgg.cn/BeyondUID/resource/charremoteicon/icon_{item_id}.png"
-
-
-def loads_json(json_str: str) -> dict:
-    """将 JSON 字符串解析为字典"""
-    return json.loads(json_str)
+    return f"{iv // 10000}万" if iv >= 10000 else str(iv)

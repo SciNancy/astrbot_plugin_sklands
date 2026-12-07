@@ -5,13 +5,13 @@ AstrBot 版本改为显式调用函数，以便在刷新后更新数据库。
 """
 
 from collections.abc import Callable, Coroutine
-from typing import ParamSpec, TypeVar, Concatenate
+from typing import Concatenate, ParamSpec, TypeVar
 
 from astrbot.api import logger
 
 from .api import SklandLoginAPI
+from .exception import LoginException, RequestException, UnauthorizedException
 from .schemas import CRED
-from .exception import LoginException, UnauthorizedException, RequestException
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -27,7 +27,9 @@ async def refresh_access_token(user) -> bool:
         bool: 刷新是否成功
     """
     if not user.access_token:
-        logger.warning(f"[Skland] 用户 {user.platform_user_id} 没有 access_token，无法刷新")
+        logger.warning(
+            f"[Skland] 用户 {user.platform_user_id} 没有 access_token，无法刷新"
+        )
         return False
 
     try:
@@ -96,16 +98,24 @@ async def call_api_with_refresh(
     try:
         return await api_func(cred, *args, **kwargs)
     except LoginException as e:
-        logger.info(f"[Skland] 用户 {user.platform_user_id} access_token 失效，尝试刷新...")
+        logger.info(
+            f"[Skland] 用户 {user.platform_user_id} access_token 失效，尝试刷新..."
+        )
         if await refresh_access_token(user):
             new_cred = CRED(cred=user.cred, token=user.cred_token, userId=cred.userId)
             return await api_func(new_cred, *args, **kwargs)
         else:
-            raise LoginException(f"Token 已失效，请使用 /sk login 重新扫码绑定。\n原始错误: {e}") from e
+            raise LoginException(
+                f"Token 已失效，请使用 /sk login 重新扫码绑定。\n原始错误: {e}"
+            ) from e
     except UnauthorizedException as e:
-        logger.info(f"[Skland] 用户 {user.platform_user_id} cred_token 失效，尝试刷新...")
+        logger.info(
+            f"[Skland] 用户 {user.platform_user_id} cred_token 失效，尝试刷新..."
+        )
         if await refresh_cred_token(user):
             new_cred = CRED(cred=user.cred, token=user.cred_token, userId=cred.userId)
             return await api_func(new_cred, *args, **kwargs)
         else:
-            raise UnauthorizedException(f"Token 已失效，请使用 /sk login 重新扫码绑定。\n原始错误: {e}") from e
+            raise UnauthorizedException(
+                f"Token 已失效，请使用 /sk login 重新扫码绑定。\n原始错误: {e}"
+            ) from e

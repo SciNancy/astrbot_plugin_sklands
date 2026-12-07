@@ -24,7 +24,8 @@ class EndfieldSignResponse(BaseModel):
         summary = []
         for award_id in self.awardIds:
             resource_info = self.resourceInfoMap.get(
-                award_id.id, AwardInfo(id=award_id.id, name="未知物品", count=0, icon="")
+                award_id.id,
+                AwardInfo(id=award_id.id, name="未知物品", count=0, icon=""),
             )
             name = resource_info.name
             count = resource_info.count

@@ -7,17 +7,18 @@ AstrBot 只提供简单 KV 存储，无法满足关系型查询需求。
 import logging
 from pathlib import Path
 
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy import String, Text, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Mapped, declarative_base, mapped_column
 
 logger = logging.getLogger(__name__)
-from sqlalchemy.orm import declarative_base, Mapped, mapped_column
-from sqlalchemy import String, Text, Boolean, BigInteger, select, text
 
 Base = declarative_base()
 
 
 class SkUser(Base):
     """森空岛用户表"""
+
     __tablename__ = "skland_user"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     # 跨平台用户标识（如 "qq:123456" 或 "telegram:987654"）
@@ -33,6 +34,7 @@ class SkUser(Base):
 
 class Character(Base):
     """绑定的游戏角色表"""
+
     __tablename__ = "skland_characters"
     # 关联用户ID + 角色UID 组成复合主键
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -44,35 +46,13 @@ class Character(Base):
     isdefault: Mapped[bool] = mapped_column(default=False)
 
 
-class GachaRecord(Base):
-    """抽卡记录表"""
-    __tablename__ = "skland_gacha_record"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    uid: Mapped[int] = mapped_column()  # 关联 SkUser.id
-    char_pk_id: Mapped[int] = mapped_column()  # 关联 Character.id
-    char_uid: Mapped[str] = mapped_column(Text)
-    app_code: Mapped[str] = mapped_column(Text, default="arknights")
-    """Game App Code: arknights / endfield"""
-    item_type: Mapped[str] = mapped_column(Text, default="char")
-    """Item Type: char / weapon"""
-    pool_id: Mapped[str] = mapped_column(Text)
-    pool_name: Mapped[str] = mapped_column(Text)
-    char_id: Mapped[str] = mapped_column(Text)
-    char_name: Mapped[str] = mapped_column(Text)
-    rarity: Mapped[int] = mapped_column()
-    is_new: Mapped[bool] = mapped_column()
-    is_free: Mapped[bool] = mapped_column(default=False)
-    gacha_ts: Mapped[int] = mapped_column(BigInteger)
-    pos: Mapped[int] = mapped_column()
-
-
 class StaminaAlert(Base):
     """体力预警状态表
 
     每个角色一行，记录是否已经发送过当前满体周期的预警。
     当体力从90%以下升到90%以上时发送一次；降到90%以下后重置。
     """
+
     __tablename__ = "skland_stamina_alert"
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     # 关联 SkUser.id
@@ -97,17 +77,17 @@ _DEFAULT_DB_PATH = str(Path("data/plugin_data/astrbot-plugin-skland") / "skland.
 
 async def init_db(db_path: str = None, force: bool = False):
     """初始化数据库连接并创建表（幂等，但检测文件是否被删除）
-    
+
     Args:
         db_path: 数据库文件路径，默认为 data/plugin_data/astrbot-plugin-skland/skland.db
         force: 强制重新初始化（用于数据库文件被删除后重建）
     """
     global _engine, _session_maker
-    
+
     path = db_path or _DEFAULT_DB_PATH
     path_obj = Path(path)
     path_obj.parent.mkdir(parents=True, exist_ok=True)
-    
+
     # 如果引擎已存在，检查数据库文件是否还存在
     # 用户可能通过 rm 删除了数据库文件，但 _engine 仍然缓存着旧连接
     if _engine is not None and not force:
@@ -118,20 +98,22 @@ async def init_db(db_path: str = None, force: bool = False):
         else:
             # 一切正常，复用现有连接
             return
-    
+
     if _engine is not None and force:
         # 释放旧引擎的资源
         await _engine.dispose()
         _engine = None
         _session_maker = None
-    
+
     if _engine is None:
         _engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
         async with _engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
             # 迁移：为旧表添加 umo 列（如果不存在）
             result = await conn.execute(
-                text("SELECT name FROM pragma_table_info('skland_user') WHERE name = 'umo'")
+                text(
+                    "SELECT name FROM pragma_table_info('skland_user') WHERE name = 'umo'"
+                )
             )
             if not result.fetchone():
                 await conn.execute(text("ALTER TABLE skland_user ADD COLUMN umo TEXT"))
@@ -148,7 +130,9 @@ async def get_session() -> AsyncSession:
     return _session_maker()
 
 
-async def get_user_by_platform(session: AsyncSession, platform_user_id: str) -> SkUser | None:
+async def get_user_by_platform(
+    session: AsyncSession, platform_user_id: str
+) -> SkUser | None:
     """通过跨平台用户ID查询用户"""
     result = await session.execute(
         select(SkUser).where(SkUser.platform_user_id == platform_user_id)
@@ -156,25 +140,29 @@ async def get_user_by_platform(session: AsyncSession, platform_user_id: str) -> 
     return result.scalar_one_or_none()
 
 
-async def get_default_ark_character(session: AsyncSession, user: SkUser) -> Character | None:
+async def get_default_ark_character(
+    session: AsyncSession, user: SkUser
+) -> Character | None:
     """获取用户默认绑定的明日方舟角色"""
     result = await session.execute(
         select(Character).where(
             Character.id == user.id,
-            Character.isdefault == True,
-            Character.app_code == "arknights"
+            Character.isdefault.is_(True),
+            Character.app_code == "arknights",
         )
     )
     return result.scalar_one_or_none()
 
 
-async def get_default_ef_character(session: AsyncSession, user: SkUser) -> Character | None:
+async def get_default_ef_character(
+    session: AsyncSession, user: SkUser
+) -> Character | None:
     """获取用户默认绑定的终末地角色"""
     result = await session.execute(
         select(Character).where(
             Character.id == user.id,
-            Character.isdefault == True,
-            Character.app_code == "endfield"
+            Character.isdefault.is_(True),
+            Character.app_code == "endfield",
         )
     )
     return result.scalar_one_or_none()
@@ -184,8 +172,7 @@ async def get_ark_characters(session: AsyncSession, user: SkUser) -> list[Charac
     """获取用户绑定的所有明日方舟角色"""
     result = await session.execute(
         select(Character).where(
-            Character.id == user.id,
-            Character.app_code == "arknights"
+            Character.id == user.id, Character.app_code == "arknights"
         )
     )
     return list(result.scalars().all())
@@ -195,8 +182,7 @@ async def get_ef_characters(session: AsyncSession, user: SkUser) -> list[Charact
     """获取用户绑定的所有终末地角色"""
     result = await session.execute(
         select(Character).where(
-            Character.id == user.id,
-            Character.app_code == "endfield"
+            Character.id == user.id, Character.app_code == "endfield"
         )
     )
     return list(result.scalars().all())
@@ -204,47 +190,27 @@ async def get_ef_characters(session: AsyncSession, user: SkUser) -> list[Charact
 
 async def get_all_users_with_umos(session: AsyncSession) -> list[SkUser]:
     """获取所有已保存 UMO 的用户（用于定时任务推送）"""
-    result = await session.execute(
-        select(SkUser).where(SkUser.umo.isnot(None))
-    )
+    result = await session.execute(select(SkUser).where(SkUser.umo.isnot(None)))
     return list(result.scalars().all())
 
 
-async def get_stamina_alert(session: AsyncSession, user_id: int, char_uid: str, game: str) -> StaminaAlert | None:
+async def get_stamina_alert(
+    session: AsyncSession, user_id: int, char_uid: str, game: str
+) -> StaminaAlert | None:
     """获取指定角色的预警状态"""
     result = await session.execute(
         select(StaminaAlert).where(
             StaminaAlert.user_id == user_id,
             StaminaAlert.char_uid == char_uid,
-            StaminaAlert.game == game
+            StaminaAlert.game == game,
         )
     )
     return result.scalar_one_or_none()
 
 
-async def get_gacha_records(session: AsyncSession, user_id: int, char_uid: str) -> list[GachaRecord]:
-    """获取指定用户和角色的所有抽卡记录"""
-    result = await session.execute(
-        select(GachaRecord).where(
-            GachaRecord.uid == user_id,
-            GachaRecord.char_uid == char_uid,
-        )
-    )
-    return list(result.scalars().all())
-
-
-async def delete_gacha_records(session: AsyncSession, char_pk_id: int, char_uid: str):
-    """删除指定角色的抽卡记录"""
-    from sqlalchemy import delete
-    await session.execute(
-        delete(GachaRecord).where(
-            GachaRecord.char_pk_id == char_pk_id,
-            GachaRecord.char_uid == char_uid,
-        )
-    )
-
-
-async def get_or_create_stamina_alert(session: AsyncSession, user_id: int, char_uid: str, game: str) -> StaminaAlert:
+async def get_or_create_stamina_alert(
+    session: AsyncSession, user_id: int, char_uid: str, game: str
+) -> StaminaAlert:
     """获取或创建角色的预警状态记录"""
     alert = await get_stamina_alert(session, user_id, char_uid, game)
     if alert is None:

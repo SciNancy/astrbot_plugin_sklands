@@ -4,17 +4,17 @@ from pydantic import BaseModel
 
 from .base import BaseCount
 from .buildings import (
-    Hire,
-    Labor,
-    Power,
     Control,
-    Meeting,
-    Trading,
-    Training,
     Dormitory,
     Furniture,
-    TiredChar,
+    Hire,
+    Labor,
     Manufacture,
+    Meeting,
+    Power,
+    TiredChar,
+    Trading,
+    Training,
 )
 
 
